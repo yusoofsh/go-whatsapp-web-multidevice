@@ -35,6 +35,7 @@ type Server struct {
 	resource           *url.URL
 	store              *store
 	validateCredential CredentialValidator
+	edgeIdentity       *edgeIdentityVerifier
 	now                func() time.Time
 }
 
@@ -117,8 +118,16 @@ var authorizeTemplate = template.Must(template.New("oauth-authorize").Parse(`<!d
 </html>`))
 
 func New(cfg Config, validateCredential CredentialValidator) (*Server, error) {
-	if validateCredential == nil {
-		return nil, errors.New("MCP OAuth requires a credential validator")
+	var edgeIdentity *edgeIdentityVerifier
+	if cfg.EdgeIdentity != nil {
+		verifier, err := newEdgeIdentityVerifier(*cfg.EdgeIdentity)
+		if err != nil {
+			return nil, err
+		}
+		edgeIdentity = verifier
+	}
+	if validateCredential == nil && edgeIdentity == nil {
+		return nil, errors.New("MCP OAuth requires a credential validator or an edge identity")
 	}
 	issuer, err := normalizePublicURL(cfg.IssuerURL, "issuer")
 	if err != nil {
@@ -144,6 +153,7 @@ func New(cfg Config, validateCredential CredentialValidator) (*Server, error) {
 		resource:           resource,
 		store:              store,
 		validateCredential: validateCredential,
+		edgeIdentity:       edgeIdentity,
 		now:                func() time.Time { return time.Now().UTC() },
 	}, nil
 }
@@ -386,6 +396,15 @@ func (s *Server) authorizeGET(c fiber.Ctx) error {
 	if !valid {
 		return nil
 	}
+	// An edge identity is already an authenticated browser session, so the
+	// authorization is granted directly instead of rendering a credential
+	// form the proxy would have to carry through a navigable POST.
+	if subject, ok := s.edgeIdentity.subject(c); ok {
+		return s.grantAuthorization(c, req, subject)
+	}
+	if s.validateCredential == nil {
+		return s.edgeOnlyResponse(c)
+	}
 	return s.renderAuthorize(c, fiber.StatusOK, req, client, "")
 }
 
@@ -404,12 +423,32 @@ func (s *Server) authorizePOST(c fiber.Ctx) error {
 	if !valid {
 		return nil
 	}
+	if subject, ok := s.edgeIdentity.subject(c); ok {
+		return s.grantAuthorization(c, req, subject)
+	}
+	if s.validateCredential == nil {
+		return s.edgeOnlyResponse(c)
+	}
 	if !s.validateCredential(req.Username, req.Password) {
 		return s.renderAuthorize(c, fiber.StatusUnauthorized, req, client, "Invalid username or password.")
 	}
+	return s.grantAuthorization(c, req, req.Username)
+}
+
+// edgeOnlyResponse explains that a missing identity is not a credential
+// problem when the deployment authenticates at the edge only.
+func (s *Server) edgeOnlyResponse(c fiber.Ctx) error {
+	s.setNoStore(c)
+	c.Set(fiber.HeaderXFrameOptions, "DENY")
+	c.Set(fiber.HeaderReferrerPolicy, "no-referrer")
+	return c.Status(fiber.StatusUnauthorized).SendString("Open this authorization URL through the configured authentication gateway.")
+}
+
+// grantAuthorization issues the single-use code and redirects to the client.
+func (s *Server) grantAuthorization(c fiber.Ctx, req authorizationRequest, subject string) error {
 	code, err := s.store.issueAuthorizationCode(c.Context(), AuthorizationGrant{
 		ClientID:      req.ClientID,
-		Subject:       req.Username,
+		Subject:       subject,
 		RedirectURI:   req.RedirectURI,
 		CodeChallenge: req.CodeChallenge,
 		Resource:      req.Resource,

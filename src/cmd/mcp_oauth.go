@@ -39,6 +39,24 @@ func init() {
 		config.McpOAuthDBURI,
 		"SQLite URI for OAuth clients, authorization codes, and tokens",
 	)
+	rootCmd.PersistentFlags().StringVar(
+		&config.McpOAuthEdgeIdentity,
+		"mcp-oauth-edge-identity",
+		config.McpOAuthEdgeIdentity,
+		"trust an upstream authentication proxy as the OAuth consent identity (cloudflare-access)",
+	)
+	rootCmd.PersistentFlags().StringVar(
+		&config.McpOAuthEdgeTeamDomain,
+		"mcp-oauth-edge-team-domain",
+		config.McpOAuthEdgeTeamDomain,
+		"edge identity provider team domain, e.g. example.cloudflareaccess.com",
+	)
+	rootCmd.PersistentFlags().StringSliceVar(
+		&config.McpOAuthEdgeAudience,
+		"mcp-oauth-edge-audience",
+		config.McpOAuthEdgeAudience,
+		"accepted edge identity assertion audiences (Cloudflare Access application AUD)",
+	)
 }
 
 // loadMcpOAuthEnvConfig runs from restServer after Cobra has parsed flags. It
@@ -66,6 +84,46 @@ func loadMcpOAuthEnvConfig() {
 			config.McpOAuthDBURI = value
 		}
 	}
+	if flag := flags.Lookup("mcp-oauth-edge-identity"); flag == nil || !flag.Changed {
+		if value := strings.TrimSpace(viper.GetString("mcp_oauth_edge_identity")); value != "" {
+			config.McpOAuthEdgeIdentity = value
+		}
+	}
+	if flag := flags.Lookup("mcp-oauth-edge-team-domain"); flag == nil || !flag.Changed {
+		if value := strings.TrimSpace(viper.GetString("mcp_oauth_edge_team_domain")); value != "" {
+			config.McpOAuthEdgeTeamDomain = value
+		}
+	}
+	if flag := flags.Lookup("mcp-oauth-edge-audience"); flag == nil || !flag.Changed {
+		if value := strings.TrimSpace(viper.GetString("mcp_oauth_edge_audience")); value != "" {
+			config.McpOAuthEdgeAudience = splitCommaTrimmed(value)
+		}
+	}
+}
+
+// mcpOAuthEdgeIdentityConfig builds the edge identity configuration, or nil
+// when the deployment authenticates with credentials only.
+func mcpOAuthEdgeIdentityConfig() (*mcpoauth.EdgeIdentityConfig, error) {
+	if strings.TrimSpace(config.McpOAuthEdgeIdentity) == "" {
+		return nil, nil
+	}
+	audience := make([]string, 0, len(config.McpOAuthEdgeAudience))
+	for _, value := range config.McpOAuthEdgeAudience {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			audience = append(audience, trimmed)
+		}
+	}
+	if len(audience) == 0 {
+		return nil, errors.New("MCP_OAUTH_EDGE_IDENTITY requires MCP_OAUTH_EDGE_AUDIENCE")
+	}
+	if strings.TrimSpace(config.McpOAuthEdgeTeamDomain) == "" {
+		return nil, errors.New("MCP_OAUTH_EDGE_IDENTITY requires MCP_OAUTH_EDGE_TEAM_DOMAIN")
+	}
+	return &mcpoauth.EdgeIdentityConfig{
+		Provider:   config.McpOAuthEdgeIdentity,
+		TeamDomain: config.McpOAuthEdgeTeamDomain,
+		Audience:   audience,
+	}, nil
 }
 
 // registerMcpOAuth must run before the application's global Basic Auth
@@ -76,9 +134,20 @@ func registerMcpOAuth(app *fiber.App, dm *whatsapp.DeviceManager) (*mcpoauth.Ser
 		return nil, false, nil
 	}
 
-	validateCredential, err := mcpOAuthCredentialValidator(oauthConsentCredentials())
+	edgeIdentity, err := mcpOAuthEdgeIdentityConfig()
 	if err != nil {
 		return nil, false, err
+	}
+
+	var validateCredential mcpoauth.CredentialValidator
+	if len(oauthConsentCredentials()) > 0 {
+		validateCredential, err = mcpOAuthCredentialValidator(oauthConsentCredentials())
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	if validateCredential == nil && edgeIdentity == nil {
+		return nil, false, errors.New("MCP OAuth requires APP_BASIC_AUTH, MCP_OAUTH_CONSENT_AUTH, or MCP_OAUTH_EDGE_IDENTITY")
 	}
 
 	resourceURL := strings.TrimSpace(config.McpOAuthResourceURL)
@@ -90,9 +159,10 @@ func registerMcpOAuth(app *fiber.App, dm *whatsapp.DeviceManager) (*mcpoauth.Ser
 	}
 
 	oauthServer, err := mcpoauth.New(mcpoauth.Config{
-		IssuerURL:   config.McpOAuthIssuerURL,
-		ResourceURL: resourceURL,
-		StorageURI:  config.McpOAuthDBURI,
+		IssuerURL:    config.McpOAuthIssuerURL,
+		ResourceURL:  resourceURL,
+		StorageURI:   config.McpOAuthDBURI,
+		EdgeIdentity: edgeIdentity,
 	}, validateCredential)
 	if err != nil {
 		return nil, false, err
@@ -100,15 +170,18 @@ func registerMcpOAuth(app *fiber.App, dm *whatsapp.DeviceManager) (*mcpoauth.Ser
 
 	// Apply the same failed-credential budget to the OAuth authorization form
 	// and the MCP Basic fallback. Bearer access is handled below and never
-	// consumes this Basic-only budget.
+	// consumes this Basic-only budget. An edge-identity-only deployment has no
+	// credential to verify, so the form limiter is not installed.
 	basicLimiter := newBasicAuthFailureLimiter()
 	authorizePath := strings.TrimRight(config.AppBasePath, "/") + "/oauth/authorize"
 	if strings.HasPrefix(authorizePath, "//") {
 		authorizePath = strings.TrimPrefix(authorizePath, "/")
 	}
-	app.Use(authorizePath, wrapOAuthAuthorizeBasicAuthLimiter(func(c fiber.Ctx) error {
-		return c.Next()
-	}, validateCredential, basicLimiter))
+	if validateCredential != nil {
+		app.Use(authorizePath, wrapOAuthAuthorizeBasicAuthLimiter(func(c fiber.Ctx) error {
+			return c.Next()
+		}, validateCredential, basicLimiter))
+	}
 	oauthServer.RegisterPublic(app)
 
 	var mcpRouter fiber.Router = app
@@ -116,7 +189,10 @@ func registerMcpOAuth(app *fiber.App, dm *whatsapp.DeviceManager) (*mcpoauth.Ser
 		mcpRouter = app.Group(config.AppBasePath)
 	}
 	mcpAuth := oauthServer.MCPAuthMiddleware(validateCredential)
-	useMcpOAuthMiddleware(mcpRouter, wrapMCPBasicAuthLimiter(mcpAuth, validateCredential, basicLimiter))
+	if validateCredential != nil {
+		mcpAuth = wrapMCPBasicAuthLimiter(mcpAuth, validateCredential, basicLimiter)
+	}
+	useMcpOAuthMiddleware(mcpRouter, mcpAuth)
 	uimcp.Register(mcpRouter, dm, runtimeMcpDeps())
 
 	return oauthServer, true, nil
