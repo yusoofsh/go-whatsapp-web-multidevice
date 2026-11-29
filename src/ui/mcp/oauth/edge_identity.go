@@ -144,6 +144,11 @@ func (v *edgeIdentityVerifier) trustedSubject(claims map[string]any) (string, bo
 		subject = strings.TrimSpace(stringClaim(claims, "sub"))
 	}
 	if subject == "" {
+		// Access service tokens carry neither email nor sub; the client id is
+		// in common_name.
+		subject = strings.TrimSpace(stringClaim(claims, "common_name"))
+	}
+	if subject == "" {
 		return "", false
 	}
 	return subject, true
