@@ -19,6 +19,9 @@ type Config struct {
 	IssuerURL   string
 	ResourceURL string
 	StorageURI  string
+	// EdgeIdentity, when set, trusts an upstream authentication proxy as the
+	// consent identity instead of (or in addition to) a shared credential.
+	EdgeIdentity *EdgeIdentityConfig
 }
 
 type Client struct {

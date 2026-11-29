@@ -95,6 +95,44 @@ TLS termination at the reverse proxy is fine; `MCP_OAUTH_ISSUER_URL` and `MCP_OA
 
 The authorization form validates the same Basic Auth credentials as the rest of GOWA. Internet-facing deployments should apply per-IP failed-login rate limiting and logging at the reverse proxy for `<issuer>/oauth/authorize`, just as they should for the normal Basic Auth surface.
 
+## Edge identity (authorization at the proxy)
+
+When an authentication proxy (today: Cloudflare Access) already authenticates
+the browser, GOWA can use that identity as the OAuth consent instead of a shared
+credential, so no password is stored in the deployment:
+
+```env
+APP_BASIC_AUTH=
+APP_ALLOW_UNAUTHENTICATED=true
+MCP_ENABLED=true
+MCP_OAUTH_ENABLED=true
+MCP_OAUTH_ISSUER_URL=https://gowa.example.com
+MCP_OAUTH_EDGE_IDENTITY=cloudflare-access
+MCP_OAUTH_EDGE_TEAM_DOMAIN=example.cloudflareaccess.com
+# Access application AUD, comma-separated for more than one
+MCP_OAUTH_EDGE_AUDIENCE=1c81...b60e
+```
+
+With `MCP_OAUTH_EDGE_IDENTITY` set:
+
+- A request to `/oauth/authorize` that carries a valid `Cf-Access-Jwt-Assertion`
+  is authorized immediately, with its `email` (or `sub`) claim as the consent
+  subject. The signature is verified against
+  `https://<team-domain>/cdn-cgi/access/certs`, and the `iss`, `aud`, `exp` and
+  `nbf` claims are checked; the key set is cached and refetched on rotation.
+- A request without a valid assertion gets `401` and is never shown a form,
+  because there is no credential to submit.
+- `MCP_OAUTH_CONSENT_AUTH` and `APP_BASIC_AUTH` stay optional. Configure them too
+  only if you also want the credential form as a fallback.
+
+Route the edge so that `/oauth/authorize` is Access-gated (an Access **Allow**
+policy), while `/mcp`, `/oauth/register`, `/oauth/token` and `/.well-known`
+**bypass** Access, because those endpoints answer machine clients that cannot
+complete an interactive login. Do not place an interactive Access login in front
+of a route that receives a `POST` body: Access preserves only `GET` navigations,
+so an intercepted `POST` is downgraded to a `GET` and its body is dropped, which
+silently discards the submission.
+
 ## Security model
 
 The implementation intentionally uses opaque tokens rather than JWTs:
