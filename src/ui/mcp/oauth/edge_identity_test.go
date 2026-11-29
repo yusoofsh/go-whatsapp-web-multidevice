@@ -160,6 +160,22 @@ func TestEdgeIdentityVerifierRejectsUntrustedAssertions(t *testing.T) {
 	})
 }
 
+func TestEdgeIdentityVerifierAcceptsServiceTokenSubject(t *testing.T) {
+	fixture := newEdgeTestFixture(t)
+
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set(edgeAssertionHeader, fixture.sign(edgeClaims(map[string]any{
+		"type":        "app",
+		"email":       "",
+		"sub":         "",
+		"common_name": "abc.access",
+	})))
+
+	subject, ok := edgeSubjectOf(t, fixture.srv.edgeIdentity, req)
+	assert.True(t, ok)
+	assert.Equal(t, "abc.access", subject)
+}
+
 func TestEdgeIdentityAuthorizesWithoutCredential(t *testing.T) {
 	fixture := newEdgeTestFixture(t)
 	clientID := registerTestClient(t, fixture.app)

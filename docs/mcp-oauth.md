@@ -116,8 +116,9 @@ MCP_OAUTH_EDGE_AUDIENCE=1c81...b60e
 With `MCP_OAUTH_EDGE_IDENTITY` set:
 
 - A request to `/oauth/authorize` that carries a valid `Cf-Access-Jwt-Assertion`
-  is authorized immediately, with its `email` (or `sub`) claim as the consent
-  subject. The signature is verified against
+  is authorized immediately, with its `email` claim as the consent subject
+  (`sub` or, for Access service tokens, `common_name` when `email` is absent).
+  The signature is verified against
   `https://<team-domain>/cdn-cgi/access/certs`, and the `iss`, `aud`, `exp` and
   `nbf` claims are checked; the key set is cached and refetched on rotation.
 - A request without a valid assertion gets `401` and is never shown a form,
