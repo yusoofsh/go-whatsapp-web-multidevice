@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
 	domainMessage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/message"
@@ -37,7 +38,9 @@ func mcpRPCOnDevice(t *testing.T, app *fiber.App, body string, auth bool, device
 	if auth {
 		req.SetBasicAuth("user", "secret")
 	}
-	resp, err := app.Test(req)
+	// Multi-megabyte JSON-RPC bodies are slow under -race; the default 1s
+	// Fiber test timeout is not a behavior assertion.
+	resp, err := app.Test(req, fiber.TestConfig{Timeout: 5 * time.Second})
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
