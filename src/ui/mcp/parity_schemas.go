@@ -92,11 +92,13 @@ func paritySendSchema() json.RawMessage {
 func parityChatSchema() json.RawMessage {
 	s := schemaObject(chatSchema)
 	p := schemaProperties(s)
-	schemaEnum(s, "action", "pin", "unpin", "set_disappearing")
+	schemaEnum(s, "action", "pin", "unpin", "read", "set_disappearing")
 	p["pinned"] = map[string]any{"type": "boolean"}
+	p["read"] = map[string]any{"type": "boolean", "description": "read: true marks the chat as read, false marks it unread; defaults to true"}
 	p["timer_seconds"] = map[string]any{"type": "integer", "enum": []int{0, 86400, 604800, 7776000}}
 	schemaRequires(s, "action", "pin", "chat_jid")
 	schemaRequires(s, "action", "unpin", "chat_jid")
+	schemaRequires(s, "action", "read", "chat_jid")
 	schemaRequires(s, "action", "set_disappearing", "chat_jid", "timer_seconds")
 	return schemaJSON(s)
 }

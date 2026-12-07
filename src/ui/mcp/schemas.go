@@ -38,6 +38,18 @@ const sendSchema = `{
       "type": "string",
       "description": "Act as this device instead of the connection default (X-Device-Id header)"
     },
+    "content_base64": {
+      "type": "string",
+      "description": "image/video/audio/document/sticker: inline media as base64, with or without padding or a data: URL prefix; alternative to the matching _url field"
+    },
+    "filename": {
+      "type": "string",
+      "description": "Inline upload filename used for extension and MIME detection; only the base name is kept"
+    },
+    "mime_type": {
+      "type": "string",
+      "description": "Inline upload override: concrete MIME type such as application/pdf; inferred from the filename or content when omitted"
+    },
     "is_forwarded": {
       "type": "boolean",
       "description": "Mark the message as forwarded (default false); ignored for interactive"
@@ -362,6 +374,17 @@ const sendSchema = `{
                 "image_url"
               ]
             }
+          },
+          {
+            "required": [
+              "content_base64"
+            ],
+            "not": {
+              "required": [
+                "image_url",
+                "media_id"
+              ]
+            }
           }
         ]
       }
@@ -393,6 +416,17 @@ const sendSchema = `{
             "not": {
               "required": [
                 "video_url"
+              ]
+            }
+          },
+          {
+            "required": [
+              "content_base64"
+            ],
+            "not": {
+              "required": [
+                "video_url",
+                "media_id"
               ]
             }
           }
@@ -428,6 +462,17 @@ const sendSchema = `{
                 "audio_url"
               ]
             }
+          },
+          {
+            "required": [
+              "content_base64"
+            ],
+            "not": {
+              "required": [
+                "audio_url",
+                "media_id"
+              ]
+            }
           }
         ]
       }
@@ -461,6 +506,17 @@ const sendSchema = `{
                 "file_url"
               ]
             }
+          },
+          {
+            "required": [
+              "content_base64"
+            ],
+            "not": {
+              "required": [
+                "file_url",
+                "media_id"
+              ]
+            }
           }
         ]
       }
@@ -492,6 +548,17 @@ const sendSchema = `{
             "not": {
               "required": [
                 "sticker_url"
+              ]
+            }
+          },
+          {
+            "required": [
+              "content_base64"
+            ],
+            "not": {
+              "required": [
+                "sticker_url",
+                "media_id"
               ]
             }
           }
@@ -803,6 +870,11 @@ const messageSchema = `{
     "type": "boolean",
     "description": "download_media: embed image or binary MCP content (default true); false returns a private MCP resource URI"
   },
+  "return": {
+    "type": "string",
+    "enum": ["path", "content"],
+    "description": "download_media: path returns the saved file path (default); content returns the media inline as base64 MCP content and requires MCP authentication"
+  },
   "link": {
     "type": "string",
     "description": "action=edit: optional URL; the edit is sent with a rich link preview for it, like send link (appended to message if absent)"
@@ -841,10 +913,11 @@ const chatSchema = `{
         "get_messages",
         "archive",
         "pin",
+        "read",
         "set_disappearing",
         "request_history"
       ],
-      "description": "Chat/contact query or chat setting. request_history asks the phone for older messages, anchored at the oldest stored message; they arrive asynchronously via history sync"
+      "description": "Chat/contact query or chat setting. read marks the chat as read or unread without sending read receipts. request_history asks the phone for older messages, anchored at the oldest stored message; they arrive asynchronously via history sync"
     },
     "device_id": {
       "type": "string",
@@ -896,6 +969,10 @@ const chatSchema = `{
     "pinned": {
       "type": "boolean",
       "description": "pin: true to pin, false to unpin"
+    },
+    "read": {
+      "type": "boolean",
+      "description": "read: true marks the chat as read, false marks it unread; defaults to true"
     },
     "timer_seconds": {
       "type": "integer",

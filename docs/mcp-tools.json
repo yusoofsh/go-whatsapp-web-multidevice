@@ -257,6 +257,23 @@
             "if": {
               "properties": {
                 "action": {
+                  "const": "read"
+                }
+              },
+              "required": [
+                "action"
+              ]
+            },
+            "then": {
+              "required": [
+                "chat_jid"
+              ]
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "action": {
                   "const": "set_disappearing"
                 }
               },
@@ -274,17 +291,19 @@
         ],
         "properties": {
           "action": {
-            "description": "Chat/contact query or chat setting. request_history asks the phone for older messages, anchored at the oldest stored message; they arrive asynchronously via history sync",
+            "description": "Chat/contact query or chat setting. read marks the chat as read or unread without sending read receipts. request_history asks the phone for older messages, anchored at the oldest stored message; they arrive asynchronously via history sync",
             "enum": [
               "list_chats",
               "list_contacts",
               "get_messages",
               "archive",
               "pin",
+              "read",
               "set_disappearing",
               "request_history",
               "pin",
               "unpin",
+              "read",
               "set_disappearing"
             ],
             "type": "string"
@@ -335,6 +354,10 @@
             "type": "integer"
           },
           "pinned": {
+            "type": "boolean"
+          },
+          "read": {
+            "description": "read: true marks the chat as read, false marks it unread; defaults to true",
             "type": "boolean"
           },
           "search": {
@@ -1127,6 +1150,14 @@
           "phone": {
             "description": "Phone number or group JID of the chat containing the message",
             "type": "string"
+          },
+          "return": {
+            "description": "download_media: path returns the saved file path (default); content returns the media inline as base64 MCP content and requires MCP authentication",
+            "enum": [
+              "path",
+              "content"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -1686,6 +1717,17 @@
                   "required": [
                     "media_id"
                   ]
+                },
+                {
+                  "not": {
+                    "required": [
+                      "image_url",
+                      "media_id"
+                    ]
+                  },
+                  "required": [
+                    "content_base64"
+                  ]
                 }
               ]
             }
@@ -1718,6 +1760,17 @@
                   },
                   "required": [
                     "media_id"
+                  ]
+                },
+                {
+                  "not": {
+                    "required": [
+                      "video_url",
+                      "media_id"
+                    ]
+                  },
+                  "required": [
+                    "content_base64"
                   ]
                 }
               ]
@@ -1752,6 +1805,17 @@
                   "required": [
                     "media_id"
                   ]
+                },
+                {
+                  "not": {
+                    "required": [
+                      "audio_url",
+                      "media_id"
+                    ]
+                  },
+                  "required": [
+                    "content_base64"
+                  ]
                 }
               ]
             }
@@ -1785,6 +1849,17 @@
                   "required": [
                     "media_id"
                   ]
+                },
+                {
+                  "not": {
+                    "required": [
+                      "file_url",
+                      "media_id"
+                    ]
+                  },
+                  "required": [
+                    "content_base64"
+                  ]
                 }
               ]
             }
@@ -1817,6 +1892,17 @@
                   },
                   "required": [
                     "media_id"
+                  ]
+                },
+                {
+                  "not": {
+                    "required": [
+                      "sticker_url",
+                      "media_id"
+                    ]
+                  },
+                  "required": [
+                    "content_base64"
                   ]
                 }
               ]
@@ -2353,6 +2439,10 @@
             "description": "type=contact: contact phone number",
             "type": "string"
           },
+          "content_base64": {
+            "description": "image/video/audio/document/sticker: inline media as base64, with or without padding or a data: URL prefix; alternative to the matching _url field",
+            "type": "string"
+          },
           "day_of_month": {
             "description": "recurrence=monthly (required): day to send, clamped to the month's last day",
             "maximum": 31,
@@ -2379,6 +2469,10 @@
           },
           "file_url": {
             "description": "type=document: URL of the file; MIME type and filename derived server-side",
+            "type": "string"
+          },
+          "filename": {
+            "description": "Inline upload filename used for extension and MIME detection; only the base name is kept",
             "type": "string"
           },
           "footer": {
@@ -2441,6 +2535,10 @@
           },
           "message_id": {
             "description": "type=forward: source message ID from chat storage",
+            "type": "string"
+          },
+          "mime_type": {
+            "description": "Inline upload override: concrete MIME type such as application/pdf; inferred from the filename or content when omitted",
             "type": "string"
           },
           "occurrence_limit": {
