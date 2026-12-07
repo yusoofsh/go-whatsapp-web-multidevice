@@ -2401,7 +2401,6 @@ func (r *SQLiteRepository) GetChatNameWithPushNameByDevice(deviceID string, jid 
 	return name
 }
 
-
 func (r *SQLiteRepository) eventChatName(ctx context.Context, client *whatsmeow.Client, deviceID string, jid types.JID, senderUser, pushName string) string {
 	fallback := r.GetChatNameWithPushNameByDevice(deviceID, jid, jid.String(), senderUser, pushName)
 	return whatsapp.NewChatDisplayNameResolver(ctx, client).PrivateChatName(ctx, jid, pushName, fallback)
