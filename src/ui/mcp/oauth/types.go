@@ -22,6 +22,9 @@ type Config struct {
 	// EdgeIdentity, when set, trusts an upstream authentication proxy as the
 	// consent identity instead of (or in addition to) a shared credential.
 	EdgeIdentity *EdgeIdentityConfig
+	// Usernames enables startup reconciliation and bounds which subjects may use grants.
+	// Leave nil for a custom credential validator that does not expose an account roster.
+	Usernames []string
 }
 
 type Client struct {

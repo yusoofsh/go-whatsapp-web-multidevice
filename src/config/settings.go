@@ -7,11 +7,12 @@ import (
 )
 
 var (
-	AppVersion             = "v9.11.0"
+	AppVersion             = "v9.12.0"
 	AppPort                = "3000"
 	AppHost                = "0.0.0.0"
 	AppDebug               = false
 	AppOs                  = "GOWA"
+	DeviceName             = AppOs + " " + AppVersion
 	AppPlatform            = waCompanionReg.DeviceProps_PlatformType(1)
 	AppBasicAuthCredential []string
 	// AppAllowUnauthenticated exposes device admin, send, logout, and MCP
@@ -188,6 +189,9 @@ var (
 	// by ChatwootSignDelimiter) before delivery to WhatsApp.
 	ChatwootSignMsg       = false
 	ChatwootSignDelimiter = "\n\n"
+
+	// Opt in to mirroring immediate REST text and file sends to Chatwoot.
+	ChatwootForwardRESTSends = false
 
 	// Chatwoot edit/delete propagation. When enabled, WhatsApp message edits and
 	// delete-for-everyone events are mirrored into the Chatwoot conversation as

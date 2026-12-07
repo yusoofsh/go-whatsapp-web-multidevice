@@ -35,6 +35,33 @@ func newTestSQLiteRepository(t *testing.T) *SQLiteRepository {
 	return repo
 }
 
+func TestStoreChatPreservesNewerActivity(t *testing.T) {
+	repo := newTestSQLiteRepository(t)
+	latest := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	for _, jid := range []string{"123@s.whatsapp.net", "123@g.us"} {
+		legacy := latest.In(time.FixedZone("EST", -5*3600))
+		chat := &domainChatStorage.Chat{DeviceID: "sender", JID: jid, LastMessageTime: legacy}
+		if err := repo.StoreChat(chat); err != nil {
+			t.Fatal(err)
+		}
+		chat.LastMessageTime = latest.Add(-time.Second).In(time.FixedZone("WIB", 7*3600))
+		chat.Archived = true
+		if err := repo.StoreChat(chat); err != nil {
+			t.Fatal(err)
+		}
+		// GetChats sorts the stored value alongside untouched legacy rows.
+		var preserved bool
+		err := repo.db.QueryRow("SELECT last_message_time = ? FROM chats WHERE jid = ? AND device_id = ?", legacy, jid, chat.DeviceID).Scan(&preserved)
+		if err != nil || !preserved {
+			t.Fatalf("activity format changed for %s: %v", jid, err)
+		}
+		got, err := repo.GetChatByDevice(chat.DeviceID, jid)
+		if err != nil || got == nil || !got.LastMessageTime.Equal(latest) || !got.Archived {
+			t.Fatalf("out-of-order update for %s: %+v, %v", jid, got, err)
+		}
+	}
+}
+
 func TestGroupSubjectStoreChatAndRename(t *testing.T) {
 	repo := newTestSQLiteRepository(t)
 	const group = "12345@g.us"
@@ -614,6 +641,31 @@ func getMessagesForTest(t *testing.T, repo *SQLiteRepository, deviceID, chatJID 
 // anchor lookup: it must return the earliest message by timestamp for the
 // given chat/device, ignoring newer messages and other devices' messages, and
 // return (nil, nil) for a chat with nothing stored yet.
+func TestGetNewestMessageAnchor(t *testing.T) {
+	repo := newTestSQLiteRepository(t)
+	ctx := context.Background()
+	const phone, lid = "62812@s.whatsapp.net", "98@lid"
+	ts := time.Unix(1720000000, 0)
+	rows := []*domainChatStorage.Message{
+		{DeviceID: "a", ChatJID: phone, ID: "older", Content: "fixture", Timestamp: ts},
+		{DeviceID: "a", ChatJID: lid, ID: "latest", Sender: phone, IsFromMe: true, Content: "fixture", Timestamp: ts.Add(time.Second)},
+		{DeviceID: "a", ChatJID: phone, ID: "call:1", MediaType: "call", Content: "fixture", Timestamp: ts.Add(time.Hour)},
+		{DeviceID: "b", ChatJID: lid, ID: "other-device", Content: "fixture", Timestamp: ts.Add(time.Hour)},
+		{DeviceID: "a", ChatJID: "other@lid", ID: "other-chat", Content: "fixture", Timestamp: ts.Add(time.Hour)},
+	}
+	if err := repo.StoreMessagesBatch(rows); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.GetNewestMessageAnchor(ctx, "a", phone, lid)
+	if err != nil || got == nil || got.ID != "latest" || got.Sender != phone || !got.IsFromMe || !got.Timestamp.Equal(ts.Add(time.Second)) {
+		t.Fatalf("got %+v, err %v", got, err)
+	}
+	got, err = repo.GetNewestMessageAnchor(ctx, "c", phone, lid)
+	if err != nil || got != nil {
+		t.Fatalf("empty device history: %+v, %v", got, err)
+	}
+}
+
 func TestSQLiteRepositoryGetOldestMessageByDevice(t *testing.T) {
 	repo := newTestSQLiteRepository(t)
 	deviceID := "device-a@s.whatsapp.net"

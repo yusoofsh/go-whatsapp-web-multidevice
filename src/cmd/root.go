@@ -139,6 +139,19 @@ func positiveUint32Setting(name, raw string) (uint32, error) {
 	return uint32(n), nil
 }
 
+func loadDeviceName(cmd *cobra.Command, name string) {
+	if cmd.PersistentFlags().Changed("os") {
+		name = config.AppOs
+	}
+	if strings.TrimSpace(name) == "" {
+		config.AppOs = "GOWA"
+		config.DeviceName = config.AppOs + " " + config.AppVersion
+		return
+	}
+	config.AppOs = name
+	config.DeviceName = name
+}
+
 // initEnvConfig loads configuration from environment variables
 func initEnvConfig() {
 	// Configuration includes credentials; never dump it to application logs.
@@ -152,9 +165,7 @@ func initEnvConfig() {
 	if envDebug := viper.GetBool("app_debug"); envDebug {
 		config.AppDebug = envDebug
 	}
-	if envOs := viper.GetString("app_os"); envOs != "" {
-		config.AppOs = envOs
-	}
+	loadDeviceName(rootCmd, viper.GetString("app_os"))
 	if err := loadFullHistoryConfig(rootCmd); err != nil {
 		logrus.Fatal(err)
 	}
@@ -376,6 +387,7 @@ func initEnvConfig() {
 	if envChatwootSignDelimiter := viper.GetString("chatwoot_sign_delimiter"); envChatwootSignDelimiter != "" {
 		config.ChatwootSignDelimiter = envChatwootSignDelimiter
 	}
+	config.ChatwootForwardRESTSends = viper.GetBool("chatwoot_forward_rest_sends")
 	// Chatwoot edit/delete propagation settings
 	if viper.IsSet("chatwoot_forward_edits") {
 		config.ChatwootForwardEdits = viper.GetBool("chatwoot_forward_edits")
@@ -458,8 +470,8 @@ func initFlags() {
 	rootCmd.PersistentFlags().StringVarP(
 		&config.AppOs,
 		"os", "",
-		config.AppOs,
-		`os name --os <string> | example: --os="Chrome"`,
+		"",
+		`Full linked device name (defaults to GOWA plus the version)`,
 	)
 	rootCmd.PersistentFlags().StringSliceVarP(
 		&config.AppBasicAuthCredential,
@@ -856,7 +868,9 @@ func initApp() {
 	}
 
 	chatStorageRepo = chatstorage.NewStorageRepository(chatStorageDB)
-	chatStorageRepo.InitializeSchema()
+	if err := chatStorageRepo.InitializeSchema(); err != nil {
+		logrus.WithError(err).Fatal("Failed to initialize chat storage schema")
+	}
 
 	whatsappDB := whatsapp.InitWaDB(ctx, config.DBURI)
 	var keysDB *sqlstore.Container

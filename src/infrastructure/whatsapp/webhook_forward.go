@@ -66,33 +66,59 @@ func getContactMutex(phone string) *sync.Mutex {
 }
 
 // forwardPayloadToConfiguredWebhooks attempts to deliver the provided payload to every configured webhook URL.
-// It only returns an error when all webhook deliveries fail. Partial failures are logged and suppressed so
-// successful targets still receive the event.
+// It returns a policy lookup error or a delivery error when every attempted webhook fails.
 func forwardPayloadToConfiguredWebhooks(ctx context.Context, payload map[string]any, eventName string) error {
 	deviceJID, _ := payload["device_id"].(string)
-	webhookConfig, err := webhookConfigForPayload(ctx, payload)
+	// Capture the emitting identities once: logout or re-pairing may change them during backoff.
+	device := webhookDeviceIdentity{payloadID: deviceJID}
+	if inst, ok := DeviceFromContext(ctx); ok && inst != nil {
+		inst.mu.RLock()
+		device.slotID, device.ad, device.bare = inst.id, inst.adJID, inst.jid
+		inst.mu.RUnlock()
+	}
+	webhookConfig, err := device.webhookConfig(false)
 	if errors.Is(err, errAmbiguousWebhookDevice) {
 		// Sibling companion slots share the bare account JID. Delivering with the
 		// global policy would replace the originating slot's event filter.
 		logrus.Warnf("Skipping event %s: %v (device_id=%s)", eventName, err, deviceJID)
 		return nil
 	}
+
+	// Finish enriching the shared map before Chatwoot or either webhook leg can read it.
+	addWebhookSessionID(payload)
+	if config.ChatwootEnabled && shouldForwardEventToChatwoot(eventName) && isEventWhitelistedForChatwoot(eventName) {
+		go forwardToChatwoot(ctx, payload, eventName)
+	}
+
 	if err != nil {
-		// A config lookup failure is not a delivery failure: fall back to the global
-		// webhook config so the event still reaches the global targets and Chatwoot.
-		logrus.Warnf("Failed to get webhook config for device %s, falling back to global config: %v", deviceJID, err)
-		webhookConfig = nil
+		webhookConfig, err = retryWebhookConfig(ctx, err, func(context.Context) (*domainChatStorage.DeviceWebhookConfig, error) {
+			return device.webhookConfig(true)
+		})
+		if err != nil {
+			return err
+		}
 	}
 	return forwardPayloadWithWebhookConfig(ctx, payload, eventName, webhookConfig)
 }
 
-// forwardPayloadWithWebhookConfig is forwardPayloadToConfiguredWebhooks with the device's
-// webhook config already resolved, for callers that must look it up before the device
-// record changes.
+// retryWebhookConfig retries a failed policy read before attempting any HTTP delivery.
+func retryWebhookConfig(ctx context.Context, readErr error, lookup func(context.Context) (*domainChatStorage.DeviceWebhookConfig, error)) (*domainChatStorage.DeviceWebhookConfig, error) {
+	logrus.Warnf("Webhook policy lookup failed, retrying: %v", readErr)
+	select {
+	case <-ctx.Done():
+		return nil, fmt.Errorf("webhook policy lookup: %w: %w", readErr, ctx.Err())
+	case <-time.After(time.Second):
+	}
+	cfg, err := lookup(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("webhook policy lookup after retry: %w", err)
+	}
+	return cfg, nil
+}
+
 func forwardPayloadWithWebhookConfig(ctx context.Context, payload map[string]any, eventName string, webhookConfig *domainChatStorage.DeviceWebhookConfig) error {
 	jidAllowed := !shouldIgnoreWebhookJID(payload)
 	webhookAllowed := jidAllowed && isEventWhitelistedForDevice(eventName, webhookConfig)
-	chatwootAllowed := config.ChatwootEnabled && shouldForwardEventToChatwoot(eventName) && isEventWhitelistedForChatwoot(eventName)
 
 	webhookURLs := getWebhookURLsFromConfig(webhookConfig)
 	if len(webhookURLs) == 0 {
@@ -118,24 +144,9 @@ func forwardPayloadWithWebhookConfig(ctx context.Context, payload map[string]any
 	}
 	globalAllowed := len(globalURLs) > 0
 
-	if !webhookAllowed && !globalAllowed && !chatwootAllowed {
-		logrus.Debugf("Skipping event %s - not allowed for webhooks or Chatwoot", eventName)
+	if !webhookAllowed && !globalAllowed {
+		logrus.Debugf("Skipping event %s for configured webhooks", eventName)
 		return nil
-	}
-
-	// Enrich the payload with the operator-facing session id so multi-tenant
-	// consumers can correlate a webhook (whose device_id is the WhatsApp JID)
-	// back to the session id they registered via POST /devices. Done here,
-	// synchronously, before the Chatwoot goroutine is spawned below, so the
-	// shared payload map is never mutated concurrently.
-	if webhookAllowed || globalAllowed {
-		addWebhookSessionID(payload)
-	}
-
-	// Start Chatwoot before the webhook legs: a down webhook spends ~15s in retry
-	// backoff, and Chatwoot must not wait for it.
-	if chatwootAllowed {
-		go forwardToChatwoot(ctx, payload, eventName)
 	}
 
 	// Run the two legs concurrently. They share the caller's deadline, and each URL
@@ -158,8 +169,6 @@ func forwardPayloadWithWebhookConfig(ctx context.Context, payload map[string]any
 	var webhookErr error
 	if webhookAllowed {
 		webhookErr = forwardToWebhooks(ctx, payload, eventName, webhookURLs, webhookConfig)
-	} else if chatwootAllowed {
-		logrus.Debugf("Skipping event %s for configured webhooks, but allowing Chatwoot", eventName)
 	}
 
 	if globalAllowed {
@@ -182,8 +191,10 @@ func forwardPayloadWithWebhookConfig(ctx context.Context, payload map[string]any
 // webhookStorageForTest is injectable for unit testing without a real DeviceManager.
 var webhookStorageForTest func(deviceJID string) (*domainChatStorage.DeviceRecord, error)
 
-// getDeviceRecordForTest resolves the device record, using test override if set.
-func getDeviceRecordForTest(deviceJID string) (*domainChatStorage.DeviceRecord, error) {
+func webhookDeviceRecordByJID(deviceJID string) (*domainChatStorage.DeviceRecord, error) {
+	if deviceJID == "" {
+		return nil, nil
+	}
 	if webhookStorageForTest != nil {
 		return webhookStorageForTest(deviceJID)
 	}
@@ -198,36 +209,45 @@ func getDeviceRecordForTest(deviceJID string) (*domainChatStorage.DeviceRecord, 
 // than one companion slot and the originating slot could not be selected.
 var errAmbiguousWebhookDevice = errors.New("webhook device identity is ambiguous across companion slots")
 
-// webhookConfigForPayload selects webhook policy for the originating device
-// slot. payload["device_id"] stays the public account JID; policy uses the
-// companion AD JID from the device context when that slot is known. A bare
-// account JID that matches several in-memory slots does not fall back to the
-// global filter.
-func webhookConfigForPayload(ctx context.Context, payload map[string]any) (*domainChatStorage.DeviceWebhookConfig, error) {
-	payloadID, _ := payload["device_id"].(string)
-	if inst, ok := DeviceFromContext(ctx); ok && inst != nil {
-		ad := strings.TrimSpace(inst.ADJID())
-		if ad != "" && ad != payloadID {
-			rec, err := getDeviceRecordForTest(ad)
-			if err != nil {
-				return nil, err
-			}
-			if rec != nil {
-				return webhookConfigFromRecord(rec), nil
-			}
-			bare := inst.JID()
-			if bare == "" {
-				bare = payloadID
-			}
-			if siblingCompanionCount(bare) > 1 {
-				return nil, errAmbiguousWebhookDevice
-			}
+type webhookDeviceIdentity struct {
+	payloadID, slotID, ad, bare string
+}
+
+// webhookConfig prefers the exact companion. On retry, a bare JID may now
+// identify a sibling, so require the original slot when one was captured.
+func (device webhookDeviceIdentity) webhookConfig(retry bool) (*domainChatStorage.DeviceWebhookConfig, error) {
+	ad := strings.TrimSpace(device.ad)
+	if ad != "" && ad != device.payloadID {
+		rec, err := webhookDeviceRecordByJID(ad)
+		if err != nil || rec != nil {
+			return webhookConfigFromRecord(rec), err
+		}
+		if device.bare != device.payloadID && siblingCompanionCount(device.bare) > 1 {
+			return nil, errAmbiguousWebhookDevice
 		}
 	}
-	if siblingCompanionCount(payloadID) > 1 {
+	if siblingCompanionCount(device.payloadID) > 1 {
 		return nil, errAmbiguousWebhookDevice
 	}
-	return getWebhookConfigForDevice(payloadID)
+	record, err := webhookDeviceRecordByJID(device.payloadID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get device record: %w", err)
+	}
+	if retry && !device.matchesBareRecord(record) {
+		return nil, errors.New("original webhook device could not be resolved")
+	}
+	return webhookConfigFromRecord(record), nil
+}
+
+func (device webhookDeviceIdentity) matchesBareRecord(record *domainChatStorage.DeviceRecord) bool {
+	if record == nil {
+		return false
+	}
+	if device.slotID != "" {
+		return record.DeviceID == device.slotID
+	}
+	// With no slot to compare, never downgrade a captured companion ID to a bare JID.
+	return device.ad == "" || device.ad == device.payloadID
 }
 
 // siblingCompanionCount reports how many registered slots share a bare account
@@ -261,21 +281,6 @@ func webhookConfigFromRecord(record *domainChatStorage.DeviceRecord) *domainChat
 		WebhookEvents:             record.WebhookEvents,
 		WebhookInsecureSkipVerify: record.WebhookInsecureSkipVerify,
 	}
-}
-
-// getWebhookConfigForDevice returns the webhook configuration to use for a given device.
-// If the device has a custom webhook config, it returns that config.
-// Otherwise, it returns nil (caller should use global config).
-func getWebhookConfigForDevice(deviceJID string) (*domainChatStorage.DeviceWebhookConfig, error) {
-	if deviceJID == "" {
-		return nil, nil
-	}
-
-	record, err := getDeviceRecordForTest(deviceJID)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get device record: %w", err)
-	}
-	return webhookConfigFromRecord(record), nil
 }
 
 // getWebhookURLsFromConfig extracts webhook URLs from the config.
@@ -1067,23 +1072,19 @@ func findChatwootConversation(resolved *chatwoot.ResolvedConfig, info *chatwootC
 }
 
 // syncMessageToChatwoot creates or finds contact/conversation and sends the message.
-func syncMessageToChatwoot(resolved *chatwoot.ResolvedConfig, info *chatwootContactInfo, content string, attachments []string, opts chatwoot.MessageOptions, reply *chatwootReplyTarget, deviceID string, linkRepo domainChatStorage.IChatStorageRepository) (*chatwootSyncResult, error) {
+func syncMessageToChatwoot(resolved *chatwoot.ResolvedConfig, info *chatwootContactInfo, content string, attachments []chatwoot.MessageAttachment, opts chatwoot.MessageOptions, reply *chatwootReplyTarget, deviceID string, linkRepo domainChatStorage.IChatStorageRepository) (*chatwootSyncResult, error) {
 	cw := resolved.Client
 
 	messageType := "incoming"
 	if info.IsFromMe {
 		messageType = "outgoing"
 	}
-	messageAttachments := make([]chatwoot.MessageAttachment, 0, len(attachments))
-	for _, path := range attachments {
-		messageAttachments = append(messageAttachments, chatwoot.MessageAttachment{Path: path, FileName: utils.StoredMediaDisplayName(path)})
-	}
 	post := func(conversationID int) (int, error) {
 		logrus.Infof("Chatwoot: Conversation ID: %d", conversationID)
 		attemptOpts := opts
 		body := reply.apply(conversationID, content, &attemptOpts)
 		logrus.Infof("Chatwoot: Creating message (Length: %d, Attachments: %d)", len(body), len(attachments))
-		return cw.CreateMessage(conversationID, body, messageType, messageAttachments, attemptOpts)
+		return cw.CreateMessage(conversationID, body, messageType, attachments, attemptOpts)
 	}
 	conversationID, fromLink, err := findChatwootConversation(resolved, info, deviceID, linkRepo, reply)
 	var msgID int
@@ -1694,7 +1695,7 @@ func syncPayloadToChatwoot(ctx context.Context, payload map[string]any, eventNam
 		return nil
 	}
 
-	resolved, err := getChatwootClientFn(deviceID)
+	ctx, resolved, err := resolveChatwootMessageRoute(ctx, deviceID, payload)
 	if err != nil {
 		// Transient resolution failure (e.g. storage error): let the caller retry.
 		logrus.Warnf("Chatwoot: failed to resolve client for device %s: %v", deviceID, err)
@@ -1833,7 +1834,17 @@ func syncPayloadToChatwoot(ctx context.Context, payload map[string]any, eventNam
 	if eventName == EventTypeMessage {
 		deliveredLinkRepo = linkRepo
 	}
-	result, err := syncMessageToChatwoot(resolved, info, content, attachments, msgOpts, reply, deviceID, deliveredLinkRepo)
+	messageAttachments := make([]chatwoot.MessageAttachment, 0, len(attachments))
+	document, _ := data["document"].(map[string]any)
+	for _, path := range attachments {
+		attachment := chatwoot.MessageAttachment{Path: path, FileName: utils.StoredMediaDisplayName(path)}
+		if original, ok := document["filename"].(string); ok && original != "" && path == extractMediaPath(document) {
+			attachment.FileName = original
+			_, attachment.PreserveFileName = payload[restSendSlotKey]
+		}
+		messageAttachments = append(messageAttachments, attachment)
+	}
+	result, err := syncMessageToChatwoot(resolved, info, content, messageAttachments, msgOpts, reply, deviceID, deliveredLinkRepo)
 	if err != nil {
 		return err
 	}
@@ -1857,13 +1868,15 @@ func isAlbumHeaderPayload(eventName string, data map[string]any) bool {
 	return ok
 }
 
-func forwardToChatwoot(ctx context.Context, payload map[string]any, eventName string) {
+// forwardToChatwoot reports whether the existing retry queue now owns the delivery.
+func forwardToChatwoot(ctx context.Context, payload map[string]any, eventName string) bool {
 	logrus.Infof("Chatwoot: Attempting to forward %s...", eventName)
 	deviceID, linkRepo := chatwootLinkStorageFromContext(ctx)
 	if err := syncPayloadToChatwoot(ctx, payload, eventName, deviceID, linkRepo); err != nil {
 		logrus.Errorf("Chatwoot: Failed to forward WhatsApp message %s: %v", chatwootForwardMessageID(payload), utils.MediaErrorForLog(err))
-		enqueueChatwootForwardRetry(linkRepo, deviceID, eventName, payload, err)
+		return enqueueChatwootForwardRetry(linkRepo, deviceID, eventName, payload, err)
 	}
+	return false
 }
 
 func processChatwootForwardRetryEvent(repo domainChatStorage.IChatStorageRepository, event *domainChatStorage.ChatwootForwardEvent) error {
@@ -1906,6 +1919,22 @@ func processChatwootForwardRetryEvent(repo domainChatStorage.IChatStorageReposit
 	return syncPayloadToChatwoot(ctx, payload, event.EventName, event.DeviceID, repo)
 }
 
+// removeQueuedRESTDocument deletes a finished job's staged REST copy. Call it only
+// after the job is recorded done, so a replayed job can still upload the file.
+func removeQueuedRESTDocument(payloadJSON string) {
+	var payload map[string]any
+	if json.Unmarshal([]byte(payloadJSON), &payload) != nil {
+		return
+	}
+	if _, rest := payload[restSendSlotKey]; !rest {
+		return
+	}
+	data, _ := payload["payload"].(map[string]any)
+	if path := extractMediaPath(data["document"]); path != "" {
+		removeStagedRESTDocument(path)
+	}
+}
+
 func processDueChatwootForwardRetries(repo domainChatStorage.IChatStorageRepository) {
 	if repo == nil {
 		return
@@ -1926,7 +1955,9 @@ func processDueChatwootForwardRetries(repo domainChatStorage.IChatStorageReposit
 		}
 		if err := repo.MarkChatwootForwardEventDone(event.ID); err != nil {
 			logrus.Errorf("Chatwoot: Failed to delete completed retry job %d: %v", event.ID, err)
+			continue
 		}
+		removeQueuedRESTDocument(event.PayloadJSON)
 	}
 }
 

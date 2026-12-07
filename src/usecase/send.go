@@ -26,7 +26,6 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
-	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/rest/helpers"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/validations"
 	"github.com/disintegration/imaging"
 	fiberUtils "github.com/gofiber/utils/v2"
@@ -677,7 +676,10 @@ func (service serviceSend) SendFile(ctx context.Context, request domainSend.File
 			return response, pkgError.InternalServerError(fmt.Sprintf("failed to download file from URL: %v", err))
 		}
 	} else if request.File != nil {
-		fileBytes = helpers.MultipartFormFileHeaderToBytes(request.File)
+		fileBytes, err = utils.ReadMultipartFile(request.File)
+		if err != nil {
+			return response, pkgError.InternalServerError(fmt.Sprintf("failed to read uploaded document: %v", err))
+		}
 		fileName = request.File.Filename
 	}
 
@@ -1488,8 +1490,15 @@ func (service serviceSend) SendAudio(ctx context.Context, request domainSend.Aud
 			audioDuration = getAudioDuration(tempAudioPath)
 		}
 	} else if request.Audio != nil {
-		audioBytes = helpers.MultipartFormFileHeaderToBytes(request.Audio)
-		audioMimeType = resolveAudioMIME(request.Audio.Filename, audioBytes)
+		audioBytes, err = utils.ReadMultipartFile(request.Audio)
+		if err != nil {
+			return response, pkgError.InternalServerError(fmt.Sprintf("failed to read uploaded audio: %v", err))
+		}
+		audioMimeType = request.MIMEType
+		// Voice notes must determine whether conversion to Ogg Opus is needed.
+		if audioMimeType == "" || request.PTT {
+			audioMimeType = resolveAudioMIME(request.Audio.Filename, audioBytes)
+		}
 
 		// Save to temp file to get duration
 		tempAudioPath = fmt.Sprintf("%s/temp_audio_%s", config.PathSendItems, fiberUtils.UUIDv4()+filepath.Ext(request.Audio.Filename))
@@ -1928,7 +1937,7 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 	// Check if input is animated WebP - if so, handle it specially
 	infoCtx, infoCancel := context.WithTimeout(ctx, 5*time.Second)
 	defer infoCancel()
-	isAnimatedSticker, webpWidth, webpHeight := getWebPInfo(infoCtx, stickerPath)
+	isAnimatedSticker, webpWidth, webpHeight, _ := getWebPInfo(infoCtx, stickerPath)
 	if isAnimatedSticker {
 		logrus.Info("Detected animated WebP sticker")
 
@@ -2188,11 +2197,11 @@ func uploadMediaForRecipient(ctx context.Context, client *whatsmeow.Client, medi
 
 // getWebPInfo returns whether the file is animated WebP and its dimensions.
 // It validates the file exists and is a regular file before executing webpmux.
-func getWebPInfo(ctx context.Context, filePath string) (isAnimated bool, width int, height int) {
+func getWebPInfo(ctx context.Context, filePath string) (isAnimated bool, width int, height int, delays []int) {
 	// Validate file exists and is a regular file (prevents command injection)
 	fileInfo, err := os.Stat(filePath)
 	if err != nil || !fileInfo.Mode().IsRegular() {
-		return false, 0, 0
+		return false, 0, 0, nil
 	}
 
 	// Clean path to prevent path traversal
@@ -2201,9 +2210,13 @@ func getWebPInfo(ctx context.Context, filePath string) (isAnimated bool, width i
 	cmd := exec.CommandContext(ctx, "webpmux", "-info", cleanPath)
 	output, err := cmd.Output()
 	if err != nil {
-		return false, 0, 0
+		return false, 0, 0, nil
 	}
 
+	return parseWebPInfo(output)
+}
+
+func parseWebPInfo(output []byte) (isAnimated bool, width int, height int, delays []int) {
 	outputStr := string(output)
 	isAnimated = strings.Contains(strings.ToLower(outputStr), "animation")
 
@@ -2215,11 +2228,14 @@ func getWebPInfo(ctx context.Context, filePath string) (isAnimated bool, width i
 		height, errH = strconv.Atoi(matches[2])
 		if errW != nil || errH != nil {
 			logrus.Warnf("Failed to parse WebP dimensions from '%s': width=%v, height=%v", outputStr, errW, errH)
-			return isAnimated, 0, 0
+			return isAnimated, 0, 0, nil
 		}
 	}
 
-	return isAnimated, width, height
+	if isAnimated {
+		delays = webPFrameDelays(outputStr)
+	}
+	return isAnimated, width, height, delays
 }
 
 // getDefaultEphemeralExpiration returns the disappearing-message timer this
