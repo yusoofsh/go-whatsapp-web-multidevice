@@ -283,6 +283,12 @@ func sendRequestExtras(ctx context.Context, extra ...whatsmeow.SendRequestExtra)
 // "reach-out timelock" rejection is a WhatsApp server-side restriction that the
 // client cannot retry around, so it is surfaced as-is via normalizeSendError.
 func (service serviceSend) wrapSendMessage(ctx context.Context, client *whatsmeow.Client, recipient types.JID, msg *waE2E.Message, content string, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
+	return service.sendAndStore(ctx, client, recipient, msg, content, nil, extra...)
+}
+
+// sendAndStore sends the message and stores it asynchronously on success. A
+// document send passes its bytes so the Chatwoot mirror can attach the media.
+func (service serviceSend) sendAndStore(ctx context.Context, client *whatsmeow.Client, recipient types.JID, msg *waE2E.Message, content string, file []byte, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
 	send := service.sendMessage
 	if send == nil {
 		send = (*whatsmeow.Client).SendMessage
@@ -291,6 +297,10 @@ func (service serviceSend) wrapSendMessage(ctx context.Context, client *whatsmeo
 	if err != nil {
 		return whatsmeow.SendResponse{}, normalizeSendError(err)
 	}
+
+	// Stage the opt-in Chatwoot mirror before the storage goroutine so the
+	// acknowledged send is visible to Chatwoot with its media.
+	mirror := whatsapp.PrepareRESTSendMirror(ctx, recipient, msg, ts, file)
 
 	// Store the sent message using chatstorage
 	senderJID := whatsapp.OwnSenderJID(client)
@@ -304,14 +314,25 @@ func (service serviceSend) wrapSendMessage(ctx context.Context, client *whatsmeo
 		storeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 
-		if err := service.chatStorageRepo.StoreSentMessageWithContext(storeCtx, ts.ID, senderJID, recipient.String(), content, ts.Timestamp, msg); err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
+		store := func() error {
+			return service.chatStorageRepo.StoreSentMessageWithContext(storeCtx, ts.ID, senderJID, recipient.String(), content, ts.Timestamp, msg)
+		}
+		// Give a mirrored send one fresh attempt if storage was busy.
+		storeErr := store()
+		if storeErr != nil && mirror != nil {
+			storeErr = store()
+		}
+		if storeErr != nil {
+			if errors.Is(storeErr, context.DeadlineExceeded) {
 				logrus.Warnf("Timeout storing sent message %s to %s", ts.ID, recipient.String())
 			} else {
-				logrus.Warnf("Failed to store sent message %s to %s: %v", ts.ID, recipient.String(), err)
+				logrus.Warnf("Failed to store sent message %s to %s: %v", ts.ID, recipient.String(), storeErr)
 			}
 		} else {
 			whatsapp.RecordMCPEvent(storeCtx, deviceIDFromContext(storeCtx), "message.sent", recipient.ToNonAD().String(), ts.ID)
+		}
+		if mirror != nil {
+			mirror()
 		}
 	}()
 
@@ -757,7 +778,7 @@ func (service serviceSend) SendFile(ctx context.Context, request domainSend.File
 	if request.Caption != "" {
 		caption = request.Caption
 	}
-	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, caption)
+	ts, err := service.sendAndStore(ctx, client, dataWaRecipient, msg, caption, fileBytes)
 	if err != nil {
 		return response, err
 	}
@@ -1360,6 +1381,8 @@ func buildLinkPreviewMessage(ctx context.Context, client *whatsmeow.Client, reci
 		MatchedText:   proto.String(link),
 		Description:   proto.String(metadata.Description),
 		JPEGThumbnail: metadata.JPEGThumb,
+		// Set the preview type explicitly for mobile thumbnail taps.
+		PreviewType: waE2E.ExtendedTextMessage_NONE.Enum(),
 	}}
 
 	// If we have a thumbnail image, upload it to WhatsApp's servers
