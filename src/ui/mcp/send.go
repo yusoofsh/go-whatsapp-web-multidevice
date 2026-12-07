@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
+
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/mcpstore"
 
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
@@ -88,6 +90,26 @@ func (s *SendHandler) handleSend(ctx context.Context, request mcpg.CallToolReque
 		return mcpg.NewToolResultError(err.Error()), nil
 	}
 	defer cleanup()
+
+	// Inline content_base64 or URL, when the staged-media path was not used.
+	_, inlineUpload, inlineCleanup, err := mediaSource(request, msgType)
+	if err != nil {
+		return mcpg.NewToolResultError(err.Error()), nil
+	}
+	if inlineCleanup != nil {
+		defer inlineCleanup()
+	}
+	if upload != nil && inlineUpload != nil {
+		return mcpg.NewToolResultError("use either media_id or content_base64, not both"), nil
+	}
+	if upload == nil {
+		upload = inlineUpload
+	}
+	var uploadMIME string
+	if upload != nil && (msgType == "audio" || strings.TrimSpace(request.GetString("mime_type", "")) != "") {
+		uploadMIME = upload.Header.Get("Content-Type")
+	}
+
 	var res domainSend.GenericResponse
 	switch msgType {
 	case "text":
@@ -134,6 +156,7 @@ func (s *SendHandler) handleSend(ctx context.Context, request mcpg.CallToolReque
 			BaseRequest:    base,
 			ReplyMessageID: &replyID,
 			AudioURL:       optionalMediaURL(audioURL),
+			MIMEType:       uploadMIME,
 			PTT:            request.GetBool("ptt", false),
 		})
 	case "document":
@@ -143,6 +166,7 @@ func (s *SendHandler) handleSend(ctx context.Context, request mcpg.CallToolReque
 			BaseRequest:    base,
 			ReplyMessageID: &replyID,
 			FileURL:        optionalMediaURL(fileURL),
+			MIMEType:       uploadMIME,
 			Caption:        request.GetString("caption", ""),
 			Mentions:       request.GetStringSlice("mentions", nil),
 		})

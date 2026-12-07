@@ -226,6 +226,11 @@ type serviceSend struct {
 	appService      app.IAppUsecase
 	chatStorageRepo domainChatStorage.IChatStorageRepository
 
+	// Recipient validation seam; nil uses the real login-aware lookup.
+	validateRecipient func(*whatsmeow.Client, string) (types.JID, error)
+	// Send seam; nil uses whatsmeow's client directly.
+	sendMessage func(*whatsmeow.Client, context.Context, types.JID, *waE2E.Message, ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error)
+
 	// Forward re-upload seams; nil uses the real whatsmeow/CDN implementations.
 	extractMediaFn         extractMediaFunc
 	requestMediaReuploadFn requestMediaReuploadFunc
@@ -235,9 +240,20 @@ type serviceSend struct {
 
 func NewSendService(appService app.IAppUsecase, chatStorageRepo domainChatStorage.IChatStorageRepository) domainSend.ISendUsecase {
 	return &serviceSend{
-		appService:      appService,
-		chatStorageRepo: chatStorageRepo,
+		appService:        appService,
+		chatStorageRepo:   chatStorageRepo,
+		validateRecipient: utils.ValidateJidWithLogin,
+		sendMessage:       (*whatsmeow.Client).SendMessage,
 	}
+}
+
+// validateRecipientJID resolves the recipient, falling back to the real lookup
+// for services built without the seam (tests using struct literals).
+func (service serviceSend) validateRecipientJID(client *whatsmeow.Client, phone string) (types.JID, error) {
+	if service.validateRecipient == nil {
+		return utils.ValidateJidWithLogin(client, phone)
+	}
+	return service.validateRecipient(client, phone)
 }
 
 // sendRequestExtras returns the options a send carries in its context, merged
@@ -267,7 +283,11 @@ func sendRequestExtras(ctx context.Context, extra ...whatsmeow.SendRequestExtra)
 // "reach-out timelock" rejection is a WhatsApp server-side restriction that the
 // client cannot retry around, so it is surfaced as-is via normalizeSendError.
 func (service serviceSend) wrapSendMessage(ctx context.Context, client *whatsmeow.Client, recipient types.JID, msg *waE2E.Message, content string, extra ...whatsmeow.SendRequestExtra) (whatsmeow.SendResponse, error) {
-	ts, err := client.SendMessage(ctx, recipient, msg, sendRequestExtras(ctx, extra...)...)
+	send := service.sendMessage
+	if send == nil {
+		send = (*whatsmeow.Client).SendMessage
+	}
+	ts, err := send(client, ctx, recipient, msg, sendRequestExtras(ctx, extra...)...)
 	if err != nil {
 		return whatsmeow.SendResponse{}, normalizeSendError(err)
 	}
@@ -413,7 +433,7 @@ func (service serviceSend) SendText(ctx context.Context, request domainSend.Mess
 		return response, pkgError.ErrWaCLI
 	}
 
-	dataWaRecipient, err := utils.ValidateJidWithLogin(client, request.BaseRequest.Phone)
+	dataWaRecipient, err := service.validateRecipientJID(client, request.BaseRequest.Phone)
 	if err != nil {
 		return response, err
 	}
@@ -660,7 +680,7 @@ func (service serviceSend) SendFile(ctx context.Context, request domainSend.File
 		return response, pkgError.ErrWaCLI
 	}
 
-	dataWaRecipient, err := utils.ValidateJidWithLogin(client, request.BaseRequest.Phone)
+	dataWaRecipient, err := service.validateRecipientJID(client, request.BaseRequest.Phone)
 	if err != nil {
 		return response, err
 	}
@@ -759,7 +779,7 @@ func generateDocumentThumbnail(fileBytes []byte, fileName string, mimeType strin
 	case mimeType == "application/pdf" || ext == ".pdf":
 		return generatePDFThumbnail(fileBytes, generateUUID)
 	case strings.HasPrefix(mimeType, "image/"):
-		return generateImageDocThumbnail(fileBytes, fileName, generateUUID)
+		return generateImageDocThumbnail(fileBytes)
 	default:
 		return nil
 	}
@@ -830,35 +850,23 @@ func generatePDFThumbnail(pdfBytes []byte, uuid string) []byte {
 	return thumbBytes
 }
 
+func encodeJPEGThumbnail(src image.Image) ([]byte, error) {
+	var encoded bytes.Buffer
+	if err := imaging.Encode(&encoded, utils.FitThumbnail(src), imaging.JPEG); err != nil {
+		return nil, err
+	}
+	return encoded.Bytes(), nil
+}
+
 // generateImageDocThumbnail creates a thumbnail for image files sent as documents.
-func generateImageDocThumbnail(imageBytes []byte, fileName string, uuid string) []byte {
-	safeFileName := filepath.Base(fileName)
-	tempPath := fmt.Sprintf("%s/docimg_%s_%s", config.PathSendItems, uuid, safeFileName)
-	thumbPath := fmt.Sprintf("%s/docimg_%s_thumb.jpg", config.PathSendItems, uuid)
-
-	defer func() {
-		_ = utils.RemoveFile(0, tempPath, thumbPath)
-	}()
-
-	if err := os.WriteFile(tempPath, imageBytes, 0644); err != nil {
-		return nil
-	}
-
-	srcImage, err := utils.DecodeImageFileWithinBudget(tempPath)
+func generateImageDocThumbnail(imageBytes []byte) []byte {
+	srcImage, _, err := utils.DecodeImageWithinBudget(bytes.NewReader(imageBytes))
 	if err != nil {
 		return nil
 	}
 
-	resized := utils.FitThumbnail(srcImage)
-	if err = imaging.Save(resized, thumbPath); err != nil {
-		return nil
-	}
-
-	thumbBytes, err := os.ReadFile(thumbPath)
-	if err != nil {
-		return nil
-	}
-	return thumbBytes
+	thumb, _ := encodeJPEGThumbnail(srcImage)
+	return thumb
 }
 
 func resolveDocumentMIME(filename string, fileBytes []byte) string {
@@ -1876,95 +1884,29 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 		return response, err
 	}
 
-	var (
-		stickerPath  string
-		deletedItems []string
-		stickerBytes []byte
-	)
-
-	// Resolve absolute base directory for send items
-	absBaseDir, err := filepath.Abs(config.PathSendItems)
+	base, err := filepath.Abs(config.PathSendItems)
 	if err != nil {
-		return response, pkgError.InternalServerError(fmt.Sprintf("failed to resolve base directory: %v", err))
+		return response, pkgError.InternalServerError(fmt.Sprintf("failed to resolve sticker directory: %v", err))
 	}
-
+	dir, err := os.MkdirTemp(base, "sticker_")
+	if err != nil {
+		return response, pkgError.InternalServerError(fmt.Sprintf("failed to create sticker directory: %v", err))
+	}
 	defer func() {
-		// Delete temporary files
-		for _, path := range deletedItems {
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				logrus.Warnf("Failed to cleanup temporary file %s: %v", path, err)
-			}
+		if err := os.RemoveAll(dir); err != nil {
+			logrus.Warnf("Failed to clean up sticker directory: %v", err)
 		}
 	}()
-
-	// Handle sticker from URL or file
-	if request.StickerURL != nil && *request.StickerURL != "" {
-		// Download sticker from URL
-		imageData, _, err := utils.DownloadImageFromURL(ctx, *request.StickerURL)
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to download sticker from URL: %v", err))
-		}
-
-		// Create safe temporary file within base dir
-		f, err := os.CreateTemp(absBaseDir, "sticker_*")
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to create temp file: %v", err))
-		}
-		stickerPath = f.Name()
-		if _, err := f.Write(imageData); err != nil {
-			f.Close()
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to write sticker: %v", err))
-		}
-		_ = f.Close()
-		deletedItems = append(deletedItems, stickerPath)
-	} else if request.Sticker != nil {
-		// Create safe temporary file within base dir
-		f, err := os.CreateTemp(absBaseDir, "sticker_*")
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to create temp file: %v", err))
-		}
-		stickerPath = f.Name()
-		_ = f.Close()
-
-		// Save uploaded file to safe path
-		err = fasthttp.SaveMultipartFile(request.Sticker, stickerPath)
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to save sticker: %v", err))
-		}
-		deletedItems = append(deletedItems, stickerPath)
+	stickerPath := filepath.Join(dir, "input")
+	if err := saveStickerInput(ctx, request, stickerPath); err != nil {
+		return response, err
 	}
 
-	// Check if input is animated WebP - if so, handle it specially
-	infoCtx, infoCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer infoCancel()
-	isAnimatedSticker, webpWidth, webpHeight, _ := getWebPInfo(infoCtx, stickerPath)
-	if isAnimatedSticker {
-		logrus.Info("Detected animated WebP sticker")
-
-		// Validate dimensions - must be exactly 512x512 for animated stickers
-		if webpWidth != 512 || webpHeight != 512 {
-			return response, pkgError.ValidationError(
-				fmt.Sprintf("animated WebP stickers must be exactly 512x512 pixels (got %dx%d). Please resize your sticker before uploading.", webpWidth, webpHeight))
-		}
-
-		// Validate file size - must be under 500KB
-		fileInfo, statErr := os.Stat(stickerPath)
-		if statErr != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to stat sticker file: %v", statErr))
-		}
-		if fileInfo.Size() > 500*1024 {
-			return response, pkgError.ValidationError(
-				fmt.Sprintf("animated WebP stickers must be under 500KB (got %d KB). Please reduce the file size.", fileInfo.Size()/1024))
-		}
-
-		// Use the animated WebP file directly
-		stickerBytes, err = os.ReadFile(stickerPath)
-		if err != nil {
-			return response, pkgError.InternalServerError(fmt.Sprintf("failed to read animated sticker: %v", err))
-		}
-
-		logrus.Infof("Using animated WebP sticker directly: %dx%d, %d bytes", webpWidth, webpHeight, len(stickerBytes))
-
+	stickerBytes, err := animatedStickerBytes(ctx, stickerPath)
+	if err != nil {
+		return response, err
+	}
+	if stickerBytes != nil {
 		// Upload sticker to WhatsApp servers
 		stickerUploaded, err := service.uploadMedia(ctx, client, whatsmeow.MediaImage, stickerBytes, dataWaRecipient)
 		if err != nil {
@@ -1981,8 +1923,8 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 				FileSHA256:    stickerUploaded.FileSHA256,
 				FileEncSHA256: stickerUploaded.FileEncSHA256,
 				MediaKey:      stickerUploaded.MediaKey,
-				Width:         proto.Uint32(uint32(webpWidth)),
-				Height:        proto.Uint32(uint32(webpHeight)),
+				Width:         proto.Uint32(stickerMaxEdge),
+				Height:        proto.Uint32(stickerMaxEdge),
 				IsAnimated:    proto.Bool(true),
 			},
 		}
@@ -2006,7 +1948,7 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 		content := "🎨 Animated Sticker"
 
 		// Send the animated sticker message
-		ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, content)
+		ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, content, whatsmeow.SendRequestExtra{MediaHandle: stickerUploaded.Handle})
 		if err != nil {
 			return response, err
 		}
@@ -2026,8 +1968,7 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 		// Fallback for animated WebP (the still decoder does not support it).
 		logrus.Warnf("sticker decode failed for %s: %v. Trying animated WebP fallback...", stickerPath, err)
 
-		fallbackPngPath := filepath.Join(absBaseDir, fmt.Sprintf("fallback_%s.png", fiberUtils.UUIDv4()))
-		deletedItems = append(deletedItems, fallbackPngPath)
+		fallbackPngPath := filepath.Join(dir, "fallback.png")
 
 		convertCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -2043,8 +1984,7 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 		if _, lookErr := exec.LookPath("webpmux"); lookErr == nil {
 			if _, lookErr := exec.LookPath("dwebp"); lookErr == nil {
 				logrus.Info("Trying webpmux to extract first frame from animated WebP...")
-				extractedFramePath := filepath.Join(absBaseDir, fmt.Sprintf("frame_%s.webp", fiberUtils.UUIDv4()))
-				deletedItems = append(deletedItems, extractedFramePath)
+				extractedFramePath := filepath.Join(dir, "frame.webp")
 
 				cmdWebpmux := exec.CommandContext(convertCtx, "webpmux", "-get", "frame", "1", stickerPath, "-o", extractedFramePath)
 				var stderrWebpmux bytes.Buffer
@@ -2082,12 +2022,10 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 	srcImage = utils.FitBox(srcImage, stickerMaxEdge, stickerMaxEdge)
 
 	// Convert to WebP using external command (ffmpeg or cwebp)
-	webpPath := filepath.Join(absBaseDir, fmt.Sprintf("sticker_%s.webp", fiberUtils.UUIDv4()))
-	deletedItems = append(deletedItems, webpPath)
+	webpPath := filepath.Join(dir, "sticker.webp")
 
 	// First save as PNG temporarily
-	pngPath := filepath.Join(absBaseDir, fmt.Sprintf("temp_%s.png", fiberUtils.UUIDv4()))
-	deletedItems = append(deletedItems, pngPath)
+	pngPath := filepath.Join(dir, "temp.png")
 
 	err = imaging.Save(srcImage, pngPath)
 	if err != nil {
@@ -2167,7 +2105,7 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 	content := "🎨 Sticker"
 
 	// Send the sticker message
-	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, content)
+	ts, err := service.wrapSendMessage(ctx, client, dataWaRecipient, msg, content, whatsmeow.SendRequestExtra{MediaHandle: stickerUploaded.Handle})
 	if err != nil {
 		return response, err
 	}
@@ -2175,6 +2113,21 @@ func (service serviceSend) SendSticker(ctx context.Context, request domainSend.S
 	response.MessageID = ts.ID
 	response.Status = fmt.Sprintf("Sticker sent to %s (server timestamp: %s)", request.Phone, ts.Timestamp.String())
 	return response, nil
+}
+
+func saveStickerInput(ctx context.Context, request domainSend.StickerRequest, path string) error {
+	if request.StickerURL != nil && *request.StickerURL != "" {
+		data, _, err := utils.DownloadStickerFromURL(ctx, *request.StickerURL)
+		if err != nil {
+			return pkgError.InternalServerError(fmt.Sprintf("failed to download sticker from URL: %v", err))
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			return pkgError.InternalServerError(fmt.Sprintf("failed to write downloaded sticker: %v", err))
+		}
+	} else if err := fasthttp.SaveMultipartFile(request.Sticker, path); err != nil {
+		return pkgError.InternalServerError(fmt.Sprintf("failed to save sticker upload: %v", err))
+	}
+	return nil
 }
 
 // uploadMedia uploads media for a send to recipient, using the newsletter
