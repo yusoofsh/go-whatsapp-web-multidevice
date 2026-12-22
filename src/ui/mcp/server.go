@@ -43,6 +43,11 @@ func NewServer(deps Deps, resolver deviceResolver, options ...server.ServerOptio
 	if deps.Data != nil {
 		opts = append(opts, server.WithResourceCapabilities(false, false))
 	}
+	opts = append(opts,
+		// OAuth tokens only see and call what their scopes grant (see scopes.go).
+		server.WithToolFilter(scopeToolFilter),
+		server.WithToolHandlerMiddleware(scopeMiddleware),
+	)
 	opts = append(opts, options...)
 	s := server.NewMCPServer("WhatsApp Web Multidevice MCP Server", config.AppVersion, opts...)
 	InitMcpSend(deps.Send, resolver, deps.Data).AddSendTools(s)

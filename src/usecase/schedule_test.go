@@ -4,33 +4,24 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	domainChatStorage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
-	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/chatstorage"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
 	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
-	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/sqlite"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/validations"
 	"github.com/stretchr/testify/require"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/types"
 )
-
-type scheduleRepoStub struct {
-	domainChatStorage.IChatStorageRepository
-	created *domainChatStorage.ScheduledSend
-}
-
-func (r *scheduleRepoStub) CreateScheduledSend(job *domainChatStorage.ScheduledSend) error {
-	r.created = job
-	return nil
-}
 
 type scheduleSendStub struct {
 	domainSend.ISendUsecase
@@ -47,8 +38,22 @@ func (s *scheduleSendStub) SendFile(_ context.Context, req domainSend.FileReques
 	return domainSend.GenericResponse{}, nil
 }
 
+func TestPersistAssetRejectsExistingFile(t *testing.T) {
+	dir := t.TempDir()
+	file, cleanup, err := utils.NewMultipartFile("file", "report.bin", "text/plain", bytes.NewBufferString("replacement"))
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	path := filepath.Join(dir, "attachment")
+	require.NoError(t, os.WriteFile(path, []byte("original"), 0600))
+	_, err = persistAsset(dir, "file", file)
+	require.ErrorAs(t, err, new(pkgError.InternalServerError))
+	require.NotContains(t, err.Error(), dir)
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "original", string(content))
+}
+
 func TestScheduledDocumentPreservesExplicitMIME(t *testing.T) {
-	repo := &scheduleRepoStub{}
 	data := bytes.Repeat([]byte("private fixture\n"), 100_000)
 	var dispatched *domainSend.FileRequest
 	base := &scheduleSendStub{sendFile: func(req domainSend.FileRequest) {
@@ -58,13 +63,12 @@ func TestScheduledDocumentPreservesExplicitMIME(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, sha256.Sum256(data), sha256.Sum256(content))
 	}}
-	scheduler := NewScheduleService(repo, base, nil, t.TempDir())
-	scheduler.now = func() time.Time { return scheduleTestNow }
+	scheduler, repo := newScheduleTestService(t, base)
 	ctx := whatsapp.ContextWithDevice(t.Context(), whatsapp.NewDeviceInstance("slot-a", nil, nil))
 	file, cleanup, err := utils.NewMultipartFile("file", "report.bin", "text/plain", bytes.NewReader(data))
 	require.NoError(t, err)
 	t.Cleanup(cleanup)
-	_, err = NewScheduledSendService(base, scheduler).SendFile(ctx, domainSend.FileRequest{
+	response, err := NewScheduledSendService(base, scheduler).SendFile(ctx, domainSend.FileRequest{
 		BaseRequest: domainSend.BaseRequest{
 			Phone: "628123456789",
 			ScheduleOptions: domainSend.ScheduleOptions{
@@ -75,11 +79,13 @@ func TestScheduledDocumentPreservesExplicitMIME(t *testing.T) {
 		File: file, MIMEType: "text/plain",
 	})
 	require.NoError(t, err)
-	require.NotNil(t, repo.created)
+	created, err := repo.GetScheduledSend("slot-a", response.ScheduleID)
+	require.NoError(t, err)
+	require.NotNil(t, created)
 	cleanup()
 	_, err = utils.ReadMultipartFile(file)
 	require.ErrorIs(t, err, os.ErrNotExist)
-	_, err = scheduler.dispatch(ctx, repo.created)
+	_, err = scheduler.dispatch(ctx, created)
 	require.NoError(t, err)
 	require.NotNil(t, dispatched)
 	require.Equal(t, "text/plain", dispatched.MIMEType)
@@ -88,11 +94,36 @@ func TestScheduledDocumentPreservesExplicitMIME(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
+func TestScheduledMediaReadFailureKeepsPathPrivate(t *testing.T) {
+	scheduler, repo := newScheduleTestService(t, nil)
+	ctx := scheduleTestContext()
+	file, cleanup, err := utils.NewMultipartFile("file", "report.txt", "text/plain", bytes.NewBufferString("private"))
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	req := domainSend.FileRequest{BaseRequest: domainSend.BaseRequest{Phone: "12025550101"}, File: file}
+	options := domainSend.ScheduleOptions{ScheduledAt: scheduleTestNow.Add(time.Hour).Format(time.RFC3339), Timezone: "UTC"}
+	receipt, err := scheduler.Create(ctx, "file", req.Phone, "report", options, req, file)
+	require.NoError(t, err)
+	job := reclaimScheduleTestJob(t, repo, "lease")
+	scheduler.cleanupAssets(job)
+
+	failure := scheduler.deliver(ctx, job)
+	require.ErrorIs(t, failure, errScheduledPayload)
+	require.ErrorContains(t, failure, "attachment")
+	require.NotContains(t, failure.Error(), scheduler.mediaRoot)
+	stored, err := scheduler.Get(ctx, receipt.ScheduleID)
+	require.NoError(t, err)
+	require.Equal(t, scheduleStatusFailed, stored.Status)
+	require.Equal(t, failure.Error(), stored.LastError)
+	page, err := scheduler.List(ctx, domainSend.ScheduleFilter{})
+	require.NoError(t, err)
+	require.Len(t, page.Data, 1)
+	require.Equal(t, failure.Error(), page.Data[0].LastError)
+}
+
 func TestScheduledSendStoresUserFacingDeviceID(t *testing.T) {
-	repo := &scheduleRepoStub{}
 	base := &scheduleSendStub{}
-	service := NewScheduleService(repo, base, nil, t.TempDir())
-	service.now = func() time.Time { return time.Date(2026, 9, 21, 10, 0, 0, 0, time.UTC) }
+	service, repo := newScheduleTestService(t, base)
 	decorated := NewScheduledSendService(base, service)
 	ctx := whatsapp.ContextWithDevice(context.Background(), whatsapp.NewDeviceInstance("slot-a", nil, nil))
 	response, err := decorated.SendText(ctx, domainSend.MessageRequest{
@@ -107,8 +138,74 @@ func TestScheduledSendStoresUserFacingDeviceID(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotEmpty(t, response.ScheduleID)
-	require.Equal(t, "slot-a", repo.created.DeviceID)
-	require.Equal(t, "text", repo.created.MessageType)
+	created, err := repo.GetScheduledSend("slot-a", response.ScheduleID)
+	require.NoError(t, err)
+	require.NotNil(t, created)
+	require.Equal(t, "slot-a", created.DeviceID)
+	require.Equal(t, "text", created.MessageType)
+}
+
+func TestScheduledSendIdempotency(t *testing.T) {
+	service, repo := newScheduleTestService(t, &scheduleSendStub{sendFile: func(req domainSend.FileRequest) {
+		got, err := utils.ReadMultipartFile(req.File)
+		require.NoError(t, err)
+		require.Equal(t, "original", string(got))
+	}})
+	sender := NewScheduledSendService(nil, service)
+	ctx := whatsapp.ContextWithIdempotencyKey(scheduleTestContext(), "private-key")
+	file, cleanup, err := utils.NewMultipartFile("file", "report.txt", "text/plain", bytes.NewBufferString("original"))
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	req := domainSend.FileRequest{
+		BaseRequest: domainSend.BaseRequest{
+			Phone: "628123456789",
+			ScheduleOptions: domainSend.ScheduleOptions{
+				ScheduledAt: scheduleTestNow.Add(time.Hour).Format(time.RFC3339), Timezone: "UTC", Recurrence: "daily",
+			},
+		},
+		File: file,
+	}
+	var wg sync.WaitGroup
+	var responses [4]domainSend.GenericResponse
+	var errs [4]error
+	for i := range responses {
+		wg.Go(func() { responses[i], errs[i] = sender.SendFile(ctx, req) })
+	}
+	wg.Wait()
+	first := responses[0]
+	for i := range responses {
+		require.NoError(t, errs[i])
+		require.Equal(t, first, responses[i])
+	}
+	require.NotEmpty(t, first.ScheduleID)
+	require.NotContains(t, first.ScheduleID, "private-key")
+	jobs, err := repo.ListScheduledSends(domainChatStorage.ScheduledSendFilter{DeviceID: "device-a"})
+	require.NoError(t, err)
+	require.Len(t, jobs, 1)
+	_, err = service.dispatch(ctx, jobs[0])
+	require.NoError(t, err)
+
+	otherCtx := whatsapp.ContextWithDevice(ctx, whatsapp.NewDeviceInstance("device-b", nil, nil))
+	other, err := sender.SendFile(otherCtx, req)
+	require.NoError(t, err)
+	require.NotEqual(t, first.ScheduleID, other.ScheduleID)
+
+	// A delayed retry after restart must return the original receipt even
+	// when the series has advanced beyond the first scheduled time.
+	next := scheduleTestNow.Add(25 * time.Hour)
+	changed, err := repo.SetScheduledSendStatus("device-a", first.ScheduleID, []string{"active"}, "active", &next)
+	require.NoError(t, err)
+	require.True(t, changed)
+	restarted := NewScheduleService(repo, nil, nil, service.mediaRoot)
+	restarted.now = func() time.Time { return scheduleTestNow.Add(2 * time.Hour) }
+	sender = NewScheduledSendService(nil, restarted)
+	replay, err := sender.SendFile(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, first, replay)
+	req.Phone = "628123456780"
+	_, err = sender.SendFile(ctx, req)
+	var reused pkgError.IdempotencyKeyReusedError
+	require.ErrorAs(t, err, &reused)
 }
 
 func TestHydrateAssetPreservesContentType(t *testing.T) {
@@ -167,16 +264,9 @@ func TestHydrateAssetStreamsLargeMediaIntact(t *testing.T) {
 
 var scheduleTestNow = time.Date(2026, 9, 21, 10, 0, 0, 0, time.UTC)
 
-func newScheduleTestService(t *testing.T, base domainSend.ISendUsecase) (*ScheduleService, domainChatStorage.IChatStorageRepository) {
+func newScheduleTestService(t *testing.T, base domainSend.ISendUsecase) (*ScheduleService, scheduleStore) {
 	t.Helper()
-	db, err := sql.Open(sqlite.DriverName, filepath.Join(t.TempDir(), "chatstorage.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
-	repo := chatstorage.NewStorageRepository(db)
-	require.NoError(t, repo.InitializeSchema())
-	service := NewScheduleService(repo, base, nil, t.TempDir())
-	service.now = func() time.Time { return scheduleTestNow }
-	return service, repo
+	return newScheduleTestServiceAt(t, filepath.Join(t.TempDir(), "chatstorage.db"), t.TempDir(), base, scheduleTestNow)
 }
 
 func newScheduleTestJob(id, recurrence string, nextRunAt time.Time) *domainChatStorage.ScheduledSend {
@@ -188,7 +278,7 @@ func newScheduleTestJob(id, recurrence string, nextRunAt time.Time) *domainChatS
 }
 
 // claimScheduleTestJob stores job and leases it the way the worker does.
-func claimScheduleTestJob(t *testing.T, service *ScheduleService, repo domainChatStorage.IChatStorageRepository, job *domainChatStorage.ScheduledSend) *domainChatStorage.ScheduledSend {
+func claimScheduleTestJob(t *testing.T, service *ScheduleService, repo scheduleStore, job *domainChatStorage.ScheduledSend) *domainChatStorage.ScheduledSend {
 	t.Helper()
 	require.NoError(t, repo.CreateScheduledSend(job))
 	require.NoError(t, os.MkdirAll(filepath.Join(service.mediaRoot, "scheduled", job.ID), 0o700))
@@ -199,7 +289,8 @@ func claimScheduleTestJob(t *testing.T, service *ScheduleService, repo domainCha
 }
 
 func scheduleTestContext() context.Context {
-	return whatsapp.ContextWithDevice(context.Background(), whatsapp.NewDeviceInstance("device-a", nil, nil))
+	client := whatsapp.ClientFromContext(scopeContext(scopeDeviceA))
+	return whatsapp.ContextWithDevice(context.Background(), whatsapp.NewDeviceInstance("device-a", client, nil))
 }
 
 func TestScheduleDeliverClassifiesFailures(t *testing.T) {
@@ -246,6 +337,18 @@ func TestScheduleDeliverClassifiesFailures(t *testing.T) {
 			wantAssets:   true,
 		},
 		{
+			name:       "send pacing waits for the allowance without using an attempt",
+			recurrence: "once",
+			attempts:   scheduleMaxAttempts - 1,
+			send: func() (domainSend.GenericResponse, error) {
+				return domainSend.GenericResponse{}, pkgError.SendPacingError{Reason: "the daily allowance of 20 sends is used up", RetryAfter: 2 * time.Hour}
+			},
+			wantStatus:   scheduleStatusActive,
+			wantAttempts: scheduleMaxAttempts - 1,
+			wantNext:     scheduleTestNow.Add(2 * time.Hour),
+			wantAssets:   true,
+		},
+		{
 			name:       "validation error fails permanently",
 			recurrence: "once",
 			send: func() (domainSend.GenericResponse, error) {
@@ -282,7 +385,7 @@ func TestScheduleDeliverClassifiesFailures(t *testing.T) {
 			job.Attempts = tt.attempts
 			claimed := claimScheduleTestJob(t, service, repo, job)
 
-			require.Error(t, service.deliver(context.Background(), claimed))
+			require.Error(t, service.deliver(scheduleTestContext(), claimed))
 
 			stored, err := repo.GetScheduledSend("device-a", "job")
 			require.NoError(t, err)
@@ -294,6 +397,75 @@ func TestScheduleDeliverClassifiesFailures(t *testing.T) {
 			}
 			_, statErr := os.Stat(filepath.Join(service.mediaRoot, "scheduled", "job"))
 			require.Equal(t, tt.wantAssets, statErr == nil)
+		})
+	}
+}
+
+func TestScheduledSendPacingReadFailurePreservesLastAttempt(t *testing.T) {
+	f := newPacingFixture(t, []int{5}, nil)
+	f.service.validateRecipient = func(_ *whatsmeow.Client, phone string) (types.JID, error) { return utils.ParseJID(phone) }
+	f.service.chatStorageRepo = failingPacingCount{f.repo}
+	service, repo := newScheduleTestService(t, f.service)
+	job := newScheduleTestJob("paced", "once", scheduleTestNow)
+	job.Attempts = scheduleMaxAttempts - 1
+	claimed := claimScheduleTestJob(t, service, repo, job)
+
+	require.ErrorContains(t, service.deliver(f.ctx, claimed), "database is locked")
+	require.Zero(t, f.sends.Load())
+	stored, err := repo.GetScheduledSend(job.DeviceID, job.ID)
+	require.NoError(t, err)
+	require.Equal(t, scheduleStatusActive, stored.Status)
+	require.Equal(t, job.Attempts, stored.Attempts)
+	require.NotEmpty(t, stored.PendingMessageID)
+	require.Equal(t, claimed.PendingMessageID, stored.PendingMessageID)
+	require.True(t, stored.NextRunAt.Equal(scheduleTestNow.Add(30*time.Second)))
+
+	f.service.chatStorageRepo = f.repo
+	service.now = func() time.Time { return stored.NextRunAt }
+	retry, err := repo.ClaimNextScheduledSend(service.now(), service.now().Add(2*time.Minute), "retry")
+	require.NoError(t, err)
+	require.NotNil(t, retry)
+	require.NoError(t, service.deliver(f.ctx, retry))
+	require.EqualValues(t, 1, f.sends.Load())
+}
+
+func TestScheduledPollPacingPreservesPendingAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		attempts int
+	}{
+		{"before first send", 0},
+		{"before last send", scheduleMaxAttempts - 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newPacingFixture(t, []int{1}, nil)
+			f.service.validateRecipient = func(_ *whatsmeow.Client, phone string) (types.JID, error) { return utils.ParseJID(phone) }
+			service, repo := newScheduleTestService(t, f.service)
+			job := newScheduleTestJob("paced-poll", "once", scheduleTestNow)
+			job.Attempts = tc.attempts
+			job.MessageType = "poll"
+			job.PayloadJSON = `{"phone":"628123456789","question":"Lunch?","options":["Pizza","Sushi"],"max_answer":1}`
+			first := claimScheduleTestJob(t, service, repo, job)
+			f.service.chatStorageRepo = failingPacingCount{f.repo}
+			require.ErrorContains(t, service.deliver(f.ctx, first), "database is locked")
+			require.NotEmpty(t, first.PendingMessageID)
+			require.Len(t, first.PendingPollSecret, 32)
+			reclaim := func(token string) *domainChatStorage.ScheduledSend {
+				t.Helper()
+				next := reclaimScheduleTestJob(t, repo, token)
+				require.Equal(t, job.Attempts, next.Attempts)
+				require.Equal(t, first.PendingMessageID, next.PendingMessageID)
+				require.Equal(t, first.PendingPollSecret, next.PendingPollSecret)
+				return next
+			}
+			f.service.chatStorageRepo = f.repo
+			f.stored("phone", pacingContact(1), true, f.now)
+			requirePaced(t, service.deliver(f.ctx, reclaim("limited")), 12*time.Hour, "daily allowance")
+			require.NoError(t, service.Pause(f.ctx, job.ID))
+			require.NoError(t, service.Resume(f.ctx, job.ID))
+			require.NoError(t, service.processJob(f.ctx, reclaim("offline")))
+			reclaim("retry")
+			require.Zero(t, f.sends.Load())
 		})
 	}
 }
@@ -446,7 +618,7 @@ func TestScheduleStatusChangesReportNotFoundAndConflicts(t *testing.T) {
 }
 
 type scheduleIDsRepoStub struct {
-	domainChatStorage.IChatStorageRepository
+	scheduleStore
 	ids []string
 	err error
 }
@@ -467,7 +639,9 @@ func TestScheduleGarbageCollectAssets(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			service := NewScheduleService(tt.repo, &scheduleSendStub{}, nil, t.TempDir())
+			service, repo := newScheduleTestService(t, nil)
+			tt.repo.scheduleStore = repo
+			service.repo = tt.repo
 			for _, id := range []string{"live", "dead"} {
 				require.NoError(t, os.MkdirAll(filepath.Join(service.mediaRoot, "scheduled", id), 0o700))
 			}
@@ -498,4 +672,31 @@ func TestScheduledSendRejectsUnschedulableRequests(t *testing.T) {
 	})
 	require.ErrorAs(t, err, &validationErr)
 	require.ErrorContains(t, err, "not found")
+}
+
+func TestScheduleOperationBindings(t *testing.T) {
+	service := NewScheduleService(nil, nil, nil, t.TempDir())
+	payloads := map[string]any{
+		"text": domainSend.MessageRequest{}, "image": domainSend.ImageRequest{},
+		"file": domainSend.FileRequest{}, "video": domainSend.VideoRequest{},
+		"audio": domainSend.AudioRequest{}, "sticker": domainSend.StickerRequest{},
+		"contact": domainSend.ContactRequest{}, "link": domainSend.LinkRequest{},
+		"location": domainSend.LocationRequest{}, "poll": domainSend.PollRequest{},
+		"forward": domainSend.ForwardRequest{},
+	}
+	require.Len(t, service.operations, len(payloads))
+	for kind, empty := range payloads {
+		t.Run(kind, func(t *testing.T) {
+			require.NoError(t, validations.ValidateListSchedules(t.Context(), &domainSend.ScheduleFilter{MessageType: kind}))
+			require.Contains(t, service.operations, kind)
+			// A correctly typed but empty request must reach the validator.
+			var invalid pkgError.ValidationError
+			require.ErrorAs(t, service.operations[kind].validate(t.Context(), empty), &invalid)
+			_, err := service.dispatch(t.Context(), &domainChatStorage.ScheduledSend{MessageType: kind, PayloadJSON: "{"})
+			require.ErrorIs(t, err, errScheduledPayload)
+		})
+	}
+	require.ErrorIs(t, service.operations["file"].validate(t.Context(), domainSend.ImageRequest{}), errScheduledPayload)
+	_, err := service.dispatch(t.Context(), &domainChatStorage.ScheduledSend{MessageType: "unknown", PayloadJSON: "{}"})
+	require.ErrorIs(t, err, errScheduledPayload)
 }

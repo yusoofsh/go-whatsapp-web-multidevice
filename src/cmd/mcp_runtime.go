@@ -40,8 +40,19 @@ func loadMcpRuntimeConfig() {
 		config.McpDataDir = viper.GetString("mcp_data_dir")
 	}
 }
-func runtimeMcpDeps() uimcp.Deps {
-	return uimcp.Deps{Data: mcpData, App: appUsecase, Send: sendUsecase, Chat: chatUsecase, User: userUsecase, Message: messageUsecase, Group: groupUsecase, Device: deviceUsecase, Newsletter: newsletterUsecase, Call: callUsecase, Schedule: scheduleUsecase}
+
+// runtimeMcpDeps adds the fork-only MCP dependencies to the shared use cases.
+func runtimeMcpDeps(svc services) uimcp.Deps {
+	deps := svc.Deps
+	deps.Data, deps.Device, deps.Call = mcpData, svc.Device, svc.Call
+	return deps
+}
+func closeMcpData() {
+	whatsapp.SetMCPEventStore(nil)
+	if mcpData != nil {
+		_ = mcpData.Close()
+		mcpData = nil
+	}
 }
 func initializeMcpData() error {
 	if !config.McpEnabled {
@@ -57,7 +68,7 @@ func initializeMcpData() error {
 	}
 	return err
 }
-func startNativeMcpGateway(dm *whatsapp.DeviceManager, oauthServer *mcpoauth.Server) (func(), error) {
+func startNativeMcpGateway(deps uimcp.Deps, dm *whatsapp.DeviceManager, oauthServer *mcpoauth.Server) (func(), error) {
 	noop := func() {}
 	if !config.McpEnabled || !config.McpStreamingEnabled {
 		return noop, nil
@@ -67,28 +78,28 @@ func startNativeMcpGateway(dm *whatsapp.DeviceManager, oauthServer *mcpoauth.Ser
 	}
 	var basic mcpoauth.CredentialValidator
 	if len(config.AppBasicAuthCredential) > 0 {
-		var err error
-		basic, err = mcpOAuthCredentialValidator(config.AppBasicAuthCredential)
+		accounts, err := parseBasicAuthAccounts(config.AppBasicAuthCredential)
 		if err != nil {
 			return noop, err
 		}
+		basic = accounts.validate
 	}
 	if basic == nil && oauthServer == nil {
 		return noop, errors.New("MCP requires APP_BASIC_AUTH or MCP OAuth")
 	}
 	basicLimiter := newBasicAuthFailureLimiter()
-	authenticate := func(r *http.Request) (string, error) {
+	authenticate := func(r *http.Request) (mcpoauth.HTTPPrincipal, error) {
 		scheme, _, _, _ := parseBasicAuthorization(r.Header.Get("Authorization"))
 		if scheme == "basic" && basic != nil {
 			username, valid, err := authenticateNativeBasic(r, basic, basicLimiter, config.AppTrustedProxies)
 			if err != nil {
-				return "", err
+				return mcpoauth.HTTPPrincipal{}, err
 			}
 			if valid {
 				if oauthServer != nil {
 					return oauthServer.AuthenticateHTTP(r.Context(), r.Header.Get("Authorization"), basic)
 				}
-				return "basic:" + username, nil
+				return mcpoauth.HTTPPrincipal{Key: "basic:" + username, Subject: username}, nil
 			}
 		}
 		if oauthServer != nil {
@@ -97,11 +108,11 @@ func startNativeMcpGateway(dm *whatsapp.DeviceManager, oauthServer *mcpoauth.Ser
 		if basic != nil {
 			user, password, ok := r.BasicAuth()
 			if !ok || !basic(user, password) {
-				return "", errors.New("invalid credentials")
+				return mcpoauth.HTTPPrincipal{}, errors.New("invalid credentials")
 			}
-			return "basic:" + user, nil
+			return mcpoauth.HTTPPrincipal{Key: "basic:" + user, Subject: user}, nil
 		}
-		return "", errors.New("invalid credentials")
+		return mcpoauth.HTTPPrincipal{}, errors.New("invalid credentials")
 	}
 	challenge := `Basic realm="GOWA MCP"`
 	if oauthServer != nil {
@@ -109,7 +120,7 @@ func startNativeMcpGateway(dm *whatsapp.DeviceManager, oauthServer *mcpoauth.Ser
 	}
 	origins := append([]string{}, config.AppCORSAllowedOrigins...)
 	origins = append(origins, uimcp.PublicOrigin(config.McpOAuthIssuerURL))
-	handler := uimcp.NewNativeHandler(runtimeMcpDeps(), dm, authenticate, challenge, origins)
+	handler := uimcp.NewNativeHandler(deps, dm, authenticate, challenge, origins)
 	targetHost := config.AppHost
 	if targetHost == "" || targetHost == "0.0.0.0" || targetHost == "::" {
 		targetHost = "127.0.0.1"

@@ -7,9 +7,11 @@ import (
 	"io"
 	"mime/multipart"
 	"testing"
+	"time"
 
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/validations"
 	mcpg "github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
@@ -127,6 +129,21 @@ func deviceCtx() context.Context {
 }
 
 func TestHandleSendDispatch(t *testing.T) {
+	t.Run("status and link preview fields", func(t *testing.T) {
+		svc := &stubSendService{}
+		h := InitMcpSend(svc, &stubResolver{})
+		_, err := h.handleSend(deviceCtx(), callReq(map[string]any{"type": "text", "phone": "status@broadcast", "message": "Hi", "background_color": "#112233", "text_color": "#abcdef", "font": "system"}))
+		require.NoError(t, err)
+		require.Equal(t, "#112233", svc.lastText.BackgroundColor)
+		require.Equal(t, "#abcdef", svc.lastText.TextColor)
+		require.Equal(t, "system", svc.lastText.Font)
+		_, err = h.handleSend(deviceCtx(), callReq(map[string]any{"type": "link", "phone": "628", "link": "https://example.com", "caption": "Hello", "preview_title": "Daily", "preview_description": "News", "preview_thumbnail_url": "https://example.com/menu.png"}))
+		require.NoError(t, err)
+		require.Equal(t, "Daily", svc.lastLink.PreviewTitle)
+		require.Equal(t, "News", svc.lastLink.PreviewDescription)
+		require.Equal(t, "https://example.com/menu.png", svc.lastLink.PreviewThumbnailURL)
+	})
+
 	t.Run("text", func(t *testing.T) {
 		svc := &stubSendService{}
 		h := InitMcpSend(svc, &stubResolver{})
@@ -508,6 +525,24 @@ func uploadBytes(t *testing.T, header *multipart.FileHeader) []byte {
 	data, err := io.ReadAll(f)
 	require.NoError(t, err)
 	return data
+}
+
+// MCP has no status code, so a pacing refusal has to say what it is and when
+// to retry, apart from the text of a 463.
+func TestHandleSendReportsPacingRefusal(t *testing.T) {
+	svc := &stubSendService{err: pkgError.SendPacingError{Reason: "the daily allowance of 20 sends is used up", RetryAfter: time.Hour}}
+	res, err := InitMcpSend(svc, &stubResolver{}).handleSend(deviceCtx(), callReq(map[string]any{"type": "text", "phone": "628", "message": "hi"}))
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	assert.Equal(t, "SEND_PACING_LIMITED: Send pacing: the daily allowance of 20 sends is used up. Retry in 3600 seconds.", resultText(t, res))
+	assert.Equal(t, map[string]any{"code": "SEND_PACING_LIMITED", "retry_after": 3600}, res.StructuredContent)
+
+	svc.err = pkgError.ErrWaReachoutTimelock
+	res, err = InitMcpSend(svc, &stubResolver{}).handleSend(deviceCtx(), callReq(map[string]any{"type": "text", "phone": "628", "message": "hi"}))
+	require.NoError(t, err)
+	require.True(t, res.IsError)
+	assert.Equal(t, pkgError.ErrWaReachoutTimelock.Error(), resultText(t, res))
+	assert.Nil(t, res.StructuredContent)
 }
 
 func TestHandleSendInlineContent(t *testing.T) {

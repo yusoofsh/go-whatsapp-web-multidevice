@@ -5,6 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	domainDevice "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp/oauth"
 	"strings"
 
 	chat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
@@ -50,7 +54,7 @@ func registerParityTools(s *server.MCPServer, deps Deps, resolver deviceResolver
 	addParityTool(s, "whatsapp_group", "Existing group actions plus get_photo, set_photo from a staged media_id, remove_photo and bounded JSON export_participants. Numeric group IDs are normalized to @g.us. Removing photos or members is destructive.", parityGroupSchema(), true, h.group)
 	addParityTool(s, "whatsapp_app", "Existing session actions plus list_devices, add_device, remove_device using target_device_id. reject_call handles an existing incoming call only; no voice/video initiation or acceptance.", parityAppSchema(), true, h.app)
 	addParityTool(s, "whatsapp_history", "Device-scoped local archive: search_all with combined filters, chronological context, bounded JSON export, coverage and asynchronous best-effort request_backfill. Stored coverage never proves complete phone history. Text-preferring clients receive JSON results.", json.RawMessage(historySchema), false, h.history)
-	addParityTool(s, "whatsapp_newsletter", "List subscribed channels, get_messages with count/before pagination, private download_media by server_id, and unfollow. Follow, info, directory, messages, message_updates and live_updates_* delegate to the upstream channel handler. Publishing is not exposed by the pinned GoWA REST usecase.", json.RawMessage(parityNewsletterSchema), true, h.newsletter)
+	addParityTool(s, "whatsapp_newsletter", "List subscribed channels, get_messages with count/before pagination, private download_media by server_id, and unfollow. Create, mute, unmute, follow, info, directory, messages, message_updates and live_updates_* delegate to the upstream channel handler. Publishing is not exposed by the pinned GoWA REST usecase.", json.RawMessage(parityNewsletterSchema), true, h.newsletter)
 	addParityTool(s, "whatsapp_profile", "Get profile/avatar/business profile/privacy. Update own push name or avatar with staged media_id; update_profile accepts exactly one of those fields. Privacy and business-profile writes are unsupported. phone defaults to the selected account for reads and must be omitted for profile updates; select that account with device_id.", json.RawMessage(profileSchema), false, h.profile)
 }
 
@@ -75,6 +79,12 @@ func pageResult[T any](items []T, limit, offset int) (map[string]any, error) {
 	}
 	page := append([]T{}, items[start:end]...)
 	return map[string]any{"data": page, "limit": limit, "offset": offset, "total": len(items), "next_offset": offset + len(page), "has_more": end < len(items)}, nil
+}
+
+// servicePage gives a page cut by the usecase the same shape as pageResult.
+func servicePage[T any](page pagination.Page[T]) map[string]any {
+	next := page.Pagination.Offset + len(page.Data)
+	return map[string]any{"data": page.Data, "limit": page.Pagination.Limit, "offset": page.Pagination.Offset, "total": page.Pagination.Total, "next_offset": next, "has_more": next < page.Pagination.Total}
 }
 func requiredText(r mcpg.CallToolRequest, key string) (string, error) {
 	v, err := r.RequireString(key)
@@ -179,20 +189,40 @@ func (h *parityHandler) app(ctx context.Context, r mcpg.CallToolRequest) (*mcpg.
 		if h.deps.Device == nil {
 			return parityError("device management service unavailable")
 		}
+		// These actions take target_device_id, so resolveDeviceContext does not check it.
+		grant, restricted := oauth.MCPGrant(ctx)
 		if action == "list_devices" {
-			devices, err := h.deps.Device.ListDevices(ctx)
+			limit, offset := r.GetInt("limit", 50), r.GetInt("offset", 0)
+			if restricted && grant.Devices != nil {
+				allowed := make([]domainDevice.Device, 0, len(grant.Devices))
+				for _, id := range grant.Devices {
+					value, err := h.deps.Device.GetDevice(ctx, id)
+					if errors.Is(err, pkgError.ErrDeviceNotFound) {
+						continue
+					}
+					if err != nil {
+						return parityResult(nil, err)
+					}
+					allowed = append(allowed, *value)
+				}
+				page, err := pageResult(allowed, limit, offset)
+				return parityResult(page, err)
+			}
+			page, err := h.deps.Device.ListDevices(ctx, pagination.Request{Limit: limit, Offset: offset})
 			if err != nil {
 				return parityResult(nil, err)
 			}
-			page, err := pageResult(devices, r.GetInt("limit", 50), r.GetInt("offset", 0))
-			return parityResult(page, err)
+			return parityResult(servicePage(page), nil)
 		}
 		id, err := requiredText(r, "target_device_id")
 		if err != nil {
 			return parityResult(nil, err)
 		}
+		if restricted && !grant.AllowsDevice(id) {
+			return parityError("device " + id + " is not allowed for this OAuth client; re-authorize it with that device")
+		}
 		if action == "add_device" {
-			value, err := h.deps.Device.AddDevice(ctx, id, nil)
+			value, err := h.deps.Device.AddDevice(ctx, domainDevice.AddRequest{DeviceID: id})
 			return parityResult(value, err)
 		}
 		return parityOK(h.deps.Device.RemoveDevice(ctx, id))
@@ -263,7 +293,7 @@ func (h *parityHandler) group(ctx context.Context, r mcpg.CallToolRequest) (*mcp
 		if h.deps.Data == nil {
 			return parityError("private export store unavailable")
 		}
-		participants, err := h.deps.Group.GetGroupParticipants(ctx, group.GetGroupParticipantsRequest{GroupID: id})
+		participants, err := h.deps.Group.ExportGroupParticipants(ctx, id)
 		if err != nil {
 			return parityResult(nil, err)
 		}
@@ -363,12 +393,11 @@ func (h *parityHandler) newsletter(ctx context.Context, r mcpg.CallToolRequest) 
 		if h.deps.User == nil {
 			return parityError("profile service unavailable")
 		}
-		value, err := h.deps.User.MyListNewsletter(ctx)
+		value, err := h.deps.User.MyListNewsletter(ctx, pagination.Request{Limit: r.GetInt("limit", 50), Offset: r.GetInt("offset", 0)})
 		if err != nil {
 			return parityResult(nil, err)
 		}
-		page, err := pageResult(value.Data, r.GetInt("limit", 50), r.GetInt("offset", 0))
-		return parityResult(page, err)
+		return parityResult(servicePage(value), nil)
 	}
 	if h.deps.Newsletter == nil {
 		return parityError("newsletter service unavailable")

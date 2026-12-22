@@ -49,3 +49,6 @@ src/whatsapp/
 docker/mcp.env
 __pycache__/
 *.pyc
+
+# Local environment backup
+/src/.env_old

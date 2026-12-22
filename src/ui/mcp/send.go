@@ -3,12 +3,14 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/mcpstore"
 
 	domainSend "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/send"
+	pkgError "github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/error"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
 	mcpg "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -30,16 +32,13 @@ func InitMcpSend(sendService domainSend.ISendUsecase, resolver deviceResolver, s
 
 func (s *SendHandler) AddSendTools(mcpServer *server.MCPServer) {
 	tool := mcpg.NewTool("whatsapp_send",
-		mcpg.WithDescription("Send a WhatsApp message. The `type` field selects what to send: text, image, video, audio, document, sticker, location, contact, poll, link, interactive (experimental native-flow buttons or image carousel, immediate only), forward an existing message, chat_presence (start/stop the typing indicator in a chat), or presence (set this account online/offline; no phone)."),
+		mcpg.WithDescription("Send a WhatsApp message. The `type` field selects what to send: text, image, video, audio, document, sticker, location, contact, poll, link, interactive (experimental native-flow buttons or image carousel, immediate only), forward an existing message, chat_presence (start or stop typing for a phone number, LID, or group JID), or presence (set this account online/offline; no phone)."),
 		mcpg.WithTitleAnnotation("Send WhatsApp Message"),
 		mcpg.WithReadOnlyHintAnnotation(false),
 		mcpg.WithDestructiveHintAnnotation(false),
 		mcpg.WithIdempotentHintAnnotation(false),
 		mcpg.WithRawInputSchema(json.RawMessage(sendSchema)),
 	)
-	// NewTool defaults InputSchema.Type to "object"; clear it so only
-	// RawInputSchema is set, or MarshalJSON rejects the tool as conflicting.
-	tool.InputSchema = mcpg.ToolInputSchema{}
 	mcpServer.AddTool(tool, s.handleSend)
 }
 
@@ -114,11 +113,14 @@ func (s *SendHandler) handleSend(ctx context.Context, request mcpg.CallToolReque
 	switch msgType {
 	case "text":
 		res, err = s.sendService.SendText(ctx, domainSend.MessageRequest{
-			BaseRequest:    base,
-			Message:        request.GetString("message", ""),
-			ReplyMessageID: &replyID,
-			Mentions:       request.GetStringSlice("mentions", nil),
-			AllowReshare:   request.GetBool("allow_reshare", false),
+			BackgroundColor: request.GetString("background_color", ""),
+			TextColor:       request.GetString("text_color", ""),
+			Font:            request.GetString("font", ""),
+			BaseRequest:     base,
+			Message:         request.GetString("message", ""),
+			ReplyMessageID:  &replyID,
+			Mentions:        request.GetStringSlice("mentions", nil),
+			AllowReshare:    request.GetBool("allow_reshare", false),
 		})
 	case "image":
 		imageURL := request.GetString("image_url", "")
@@ -199,9 +201,12 @@ func (s *SendHandler) handleSend(ctx context.Context, request mcpg.CallToolReque
 		})
 	case "link":
 		res, err = s.sendService.SendLink(ctx, domainSend.LinkRequest{
-			BaseRequest: base,
-			Link:        request.GetString("link", ""),
-			Caption:     request.GetString("caption", ""),
+			PreviewTitle:        request.GetString("preview_title", ""),
+			PreviewDescription:  request.GetString("preview_description", ""),
+			PreviewThumbnailURL: request.GetString("preview_thumbnail_url", ""),
+			BaseRequest:         base,
+			Link:                request.GetString("link", ""),
+			Caption:             request.GetString("caption", ""),
 		})
 	case "forward":
 		forwardReq := domainSend.ForwardRequest{
@@ -241,12 +246,24 @@ func (s *SendHandler) handleSend(ctx context.Context, request mcpg.CallToolReque
 	}
 
 	if err != nil {
-		return mcpg.NewToolResultError(err.Error()), nil
+		return sendError(err), nil
 	}
 	if res.ScheduleID != "" {
 		return mcpg.NewToolResultStructured(res, fmt.Sprintf("%s scheduled with schedule_id %s, next run %s", msgType, res.ScheduleID, res.NextRunAt)), nil
 	}
 	return mcpg.NewToolResultText(fmt.Sprintf("%s sent successfully with ID %s", msgType, res.MessageID)), nil
+}
+
+// sendError reports a failed send. MCP has no status code, so a pacing refusal
+// carries its code and retry time in the text and as structured content.
+func sendError(err error) *mcpg.CallToolResult {
+	var paced pkgError.SendPacingError
+	if !errors.As(err, &paced) {
+		return mcpg.NewToolResultError(err.Error())
+	}
+	result := mcpg.NewToolResultError(paced.ErrCode() + ": " + paced.Error())
+	result.StructuredContent = map[string]any{"code": paced.ErrCode(), "retry_after": paced.RetryAfterSeconds()}
+	return result
 }
 
 func scheduleOptions(request mcpg.CallToolRequest) domainSend.ScheduleOptions {

@@ -7,11 +7,13 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -198,7 +200,19 @@ func TestEdgeIdentityAuthorizesWithoutCredential(t *testing.T) {
 	req.Header.Set(edgeAssertionHeader, fixture.sign(edgeClaims(nil)))
 	resp, err := fixture.app.Test(req)
 	require.NoError(t, err)
-	require.Equal(t, fiber.StatusFound, resp.StatusCode)
+	require.Equal(t, fiber.StatusOK, resp.StatusCode, "the edge identity must still pick permissions")
+	require.Empty(t, resp.Header.Get("Location"))
+	page, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	match := regexp.MustCompile(`name="consent_token" value="([^"]+)"`).FindSubmatch(page)
+	require.Len(t, match, 2)
+
+	form := url.Values{"consent_token": {string(match[1])}, "grant_scope": {ScopeRead}, "all_devices": {"1"}}
+	for key, values := range query {
+		form[key] = values
+	}
+	resp = postForm(t, fixture.app, "/oauth/authorize", form)
+	require.Contains(t, []int{fiber.StatusFound, fiber.StatusSeeOther}, resp.StatusCode)
 
 	callback, err := url.Parse(resp.Header.Get("Location"))
 	require.NoError(t, err)
@@ -208,6 +222,15 @@ func TestEdgeIdentityAuthorizesWithoutCredential(t *testing.T) {
 
 	tokens := exchangeTestCode(t, fixture.app, clientID, code, verifier, testResource)
 	require.NotEmpty(t, tokens.AccessToken)
+	assert.Equal(t, ScopeRead, tokens.Scope)
+
+	principal, err := fixture.srv.AuthenticateHTTP(t.Context(), "Bearer "+tokens.AccessToken, nil)
+	require.NoError(t, err)
+	require.NotNil(t, principal.Grant, "a bearer token must never look like full access")
+	assert.Equal(t, []string{ScopeRead}, principal.Grant.Scopes)
+	grant, limited := MCPGrant(principal.Context(t.Context()))
+	assert.True(t, limited)
+	assert.False(t, grant.Allows(ScopeSend))
 }
 
 func TestEdgeIdentityWithoutAssertionReturnsUnauthorized(t *testing.T) {

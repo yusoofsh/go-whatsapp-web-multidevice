@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp/oauth"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -85,12 +86,12 @@ func nativeFixture(t *testing.T) (*NativeHandler, *httptest.Server, *mcpstore.St
 	t.Helper()
 	data := parityStore(t)
 	resolver := &parityResolver{pairedTestDevice("a", "62811"), pairedTestDevice("b", "62822")}
-	auth := func(r *http.Request) (string, error) {
+	auth := func(r *http.Request) (oauth.HTTPPrincipal, error) {
 		user, password, ok := r.BasicAuth()
 		if !ok || password != "test-password" || (user != "alice" && user != "bob") {
-			return "", errors.New("denied")
+			return oauth.HTTPPrincipal{}, errors.New("denied")
 		}
-		return user, nil
+		return oauth.HTTPPrincipal{Key: user}, nil
 	}
 	h := NewNativeHandler(Deps{Data: data}, resolver, auth, `Basic realm="test"`, []string{"https://trusted.example"})
 	t.Cleanup(func() { require.NoError(t, h.Close(context.Background())) })

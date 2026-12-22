@@ -29,15 +29,13 @@ type ArchiveFilter struct {
 	Limit       int
 	Offset      int
 	Asc         bool
-	// Preserve the legacy per-chat offset contract; not exposed by the archive tool.
-	AllowLargeOffset bool
 }
 
 func (f ArchiveFilter) Validate() error {
 	if strings.TrimSpace(f.DeviceID) == "" {
 		return errors.New("device_id is required for archive access")
 	}
-	if f.Limit < 1 || f.Limit > ArchiveMaxLimit || f.Offset < 0 || (f.Offset > ArchiveMaxOffset && !f.AllowLargeOffset) {
+	if f.Limit < 1 || f.Limit > ArchiveMaxLimit || f.Offset < 0 || f.Offset > ArchiveMaxOffset {
 		return fmt.Errorf("limit must be 1..%d and offset 0..%d", ArchiveMaxLimit, ArchiveMaxOffset)
 	}
 	for _, v := range []string{f.DeviceID, f.ChatJID, f.Sender} {

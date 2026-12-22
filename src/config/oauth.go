@@ -7,7 +7,8 @@ var (
 	McpOAuthEnabled     = false
 	McpOAuthIssuerURL   = ""
 	McpOAuthResourceURL = ""
-	McpOAuthDBURI       = "file:storages/oauth.db"
+	// Blank preserves an existing storages/oauth.db and otherwise follows DB_URI for PostgreSQL.
+	McpOAuthDBURI = ""
 	// McpOAuthEdgeIdentity trusts an upstream authentication proxy as the
 	// OAuth consent identity, so the browser authorization form needs no
 	// shared credential. Supported value: "cloudflare-access". The proxy must
