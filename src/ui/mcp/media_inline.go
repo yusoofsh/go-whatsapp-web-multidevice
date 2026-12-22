@@ -18,17 +18,11 @@ import (
 // mediaSource prepares an upload or URL before dispatch. The caller owns the
 // multipart storage until the send usecase returns, including scheduled sends.
 func mediaSource(request mcpg.CallToolRequest, field string) (*string, *multipart.FileHeader, func(), error) {
-	maxSize := config.WhatsappSettingMaxFileSize
-	switch field {
-	case "document":
+	if field == "document" {
 		field = "file"
-	case "audio":
-		// Audio uses the document size limit.
-	case "image", "sticker":
-		maxSize = config.WhatsappSettingMaxImageSize
-	case "video":
-		maxSize = config.WhatsappSettingMaxVideoSize
-	default:
+	}
+	maxSize := config.MediaUploadLimit(field)
+	if maxSize == 0 {
 		return nil, nil, nil, nil
 	}
 	urlKey := field + "_url"

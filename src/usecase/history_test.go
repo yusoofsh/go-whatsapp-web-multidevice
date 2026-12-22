@@ -17,6 +17,7 @@ import (
 )
 
 type archiveUsecaseSpy struct {
+	messageFilter *storage.MessageFilter
 	storage.IChatStorageRepository
 	filter   storage.ArchiveFilter
 	messages []*storage.Message
@@ -38,6 +39,13 @@ func (s *archiveUsecaseSpy) GetChatByDevice(device, jid string) (*storage.Chat, 
 }
 func (s *archiveUsecaseSpy) GetChatMessageCountByDevice(device, jid string) (int64, error) {
 	return 999, nil
+}
+func (s *archiveUsecaseSpy) GetMessages(filter *storage.MessageFilter) ([]*storage.Message, error) {
+	s.messageFilter = filter
+	return s.messages, s.err
+}
+func (s *archiveUsecaseSpy) GetFilteredMessageCount(*storage.MessageFilter) (int64, error) {
+	return 7, s.err
 }
 func historyFixtureContext() context.Context {
 	jid := types.NewJID("111", types.DefaultUserServer)
@@ -92,13 +100,14 @@ func TestPerChatSearchKeepsAllFiltersAndPagination(t *testing.T) {
 	sent := false
 	response, err := service.GetChatMessages(historyFixtureContext(), chat.GetChatMessagesRequest{ChatJID: "10@g.us", Search: "invoice", Limit: 5, Offset: 2, StartTime: &start, EndTime: &end, MediaOnly: true, IsFromMe: &sent})
 	require.NoError(t, err)
-	require.Equal(t, "111@s.whatsapp.net", repo.filter.DeviceID)
-	require.Equal(t, "10@g.us", repo.filter.ChatJID)
-	require.Equal(t, 2, repo.filter.Offset)
-	require.True(t, repo.filter.MediaOnly)
-	require.NotNil(t, repo.filter.StartTime)
-	require.NotNil(t, repo.filter.EndTime)
-	require.NotNil(t, repo.filter.IsFromMe)
-	require.False(t, *repo.filter.IsFromMe)
+	require.Equal(t, "111@s.whatsapp.net", repo.messageFilter.DeviceID)
+	require.Equal(t, "invoice", repo.messageFilter.Search)
+	require.Equal(t, "10@g.us", repo.messageFilter.ChatJID)
+	require.Equal(t, 2, repo.messageFilter.Offset)
+	require.True(t, repo.messageFilter.MediaOnly)
+	require.NotNil(t, repo.messageFilter.StartTime)
+	require.NotNil(t, repo.messageFilter.EndTime)
+	require.NotNil(t, repo.messageFilter.IsFromMe)
+	require.False(t, *repo.messageFilter.IsFromMe)
 	require.Equal(t, 7, response.Pagination.Total)
 }

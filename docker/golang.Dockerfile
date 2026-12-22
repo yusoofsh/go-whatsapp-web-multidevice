@@ -1,7 +1,11 @@
+# For release rehearsal, supply only signed release files via
+# --build-context voip-assets=/path/to/assets. Otherwise use the public pin.
+FROM scratch AS voip-assets
+
 ############################
 # STEP 1 build executable binary
 ############################
-FROM golang:1.26.8-alpine3.23 AS builder
+FROM golang:1.28rc1-alpine3.25@sha256:f62017a298229283c5a023ccb5eb77c8d22bfd33641d24e8fcd40f969cdaf981 AS builder
 RUN apk add --no-cache gcc musl-dev gcompat
 WORKDIR /whatsapp
 
@@ -11,12 +15,19 @@ RUN go mod download
 
 # Copy source and build
 COPY ./src .
-RUN go build -ldflags="-w -s" -o /app/whatsapp
+RUN go build -trimpath -ldflags="-w -s" -o /app/whatsapp
+RUN --mount=type=bind,from=voip-assets,target=/assets \
+    source_dir="" && \
+    if [ -n "$(ls -A /assets)" ]; then source_dir=/assets; fi && \
+    go run -trimpath ./infrastructure/voip/cmd/bundle "$source_dir" /bundle && \
+    chmod 0444 /bundle/* && chmod 0555 /bundle/worker
 
 #############################
 ## STEP 2 build a smaller image
 #############################
-FROM alpine:3.23
+# Use the multi-platform index so a cached single-platform tag cannot
+# supply a different architecture than the worker and server.
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache ffmpeg libwebp-tools poppler-utils tzdata su-exec
 
 # BusyBox adduser rejects uid == gid when that gid already exists as a group; use distinct ids.
@@ -32,6 +43,7 @@ EXPOSE 3000 3001
 
 # Copy compiled from builder.
 COPY --from=builder /app/whatsapp /app/whatsapp
+COPY --from=builder /bundle/ /opt/gowa-voip/
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh && chown -R gowauser:gowa /app
 

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,12 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/stretchr/testify/require"
 )
+
+// buildApp keeps the two-value signature that the upstream route tests use.
+func buildApp(ctx context.Context, svc services) (*fiber.App, error) {
+	app, _, err := buildRESTApp(ctx, svc)
+	return app, err
+}
 
 // cmd tests share these globals and do not run in parallel.
 type routeSnapshotConfig struct {
@@ -107,27 +114,25 @@ func TestRouteSnapshot(t *testing.T) {
 			config.AppDebug = false
 		})
 
-		app, _, cleanup, err := buildRESTApp(nil)
+		app, err := buildApp(t.Context(), services{})
 		require.NoError(t, err)
-		t.Cleanup(cleanup)
+		t.Cleanup(func() { require.NoError(t, app.Shutdown()) })
 
 		root := probeRoute(t, app, http.MethodGet, "/", "", "")
 		require.Equal(t, http.StatusOK, root.status)
 		require.Contains(t, root.body, "UI disabled")
 		require.NotContains(t, root.body, "DEVICE_MANAGER_UNAVAILABLE")
 
-		// GET /mcp has no handler. The request falls through to the device
-		// group, which is how inherited middleware shows up on this path.
+		// The Fiber route rejects standalone SSE before the device group.
 		mcp := probeRoute(t, app, http.MethodGet, "/mcp", "", "")
-		require.Equal(t, http.StatusServiceUnavailable, mcp.status)
-		require.Contains(t, mcp.body, "DEVICE_MANAGER_UNAVAILABLE")
-		require.NotContains(t, mcp.auth, "Bearer")
+		require.Equal(t, http.StatusMethodNotAllowed, mcp.status)
+		require.NotContains(t, mcp.body, "DEVICE_MANAGER_UNAVAILABLE")
 
 		// "/" is on DeviceMiddleware's allow list, so this route is the one
 		// that shows a registration after the device group.
 		configs := probeRoute(t, app, http.MethodGet, "/chatwoot/configs", "", "")
-		require.Equal(t, http.StatusBadRequest, configs.status)
-		require.Contains(t, configs.body, "storage not available")
+		require.Equal(t, http.StatusInternalServerError, configs.status)
+		require.Contains(t, configs.body, "Failed to access Chatwoot device settings")
 		require.NotContains(t, configs.body, "DEVICE_MANAGER_UNAVAILABLE")
 		t.Log("route snapshot uses fiber app.Test; no listener bind")
 	})
@@ -147,9 +152,9 @@ func TestRouteSnapshot(t *testing.T) {
 			config.AppDebug = false
 		})
 
-		app, _, cleanup, err := buildRESTApp(nil)
+		app, err := buildApp(t.Context(), services{})
 		require.NoError(t, err)
-		t.Cleanup(cleanup)
+		t.Cleanup(func() { require.NoError(t, app.Shutdown()) })
 
 		root := probeRoute(t, app, http.MethodGet, "/", "", "")
 		require.Equal(t, http.StatusUnauthorized, root.status)

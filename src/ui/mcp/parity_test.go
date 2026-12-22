@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/domains/pagination"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp/oauth"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,7 +16,6 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
 	call "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/call"
 	chat "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chat"
-	storage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 	device "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/device"
 	group "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/group"
 	newsletter "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/newsletter"
@@ -24,7 +25,6 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
-	"go.mau.fi/whatsmeow/types"
 )
 
 type paritySendSpy struct {
@@ -91,12 +91,12 @@ type parityDeviceSpy struct {
 	added, removed string
 }
 
-func (s *parityDeviceSpy) ListDevices(context.Context) ([]device.Device, error) {
-	return []device.Device{{ID: "a"}, {ID: "b"}}, nil
+func (s *parityDeviceSpy) ListDevices(_ context.Context, r pagination.Request) (pagination.Page[device.Device], error) {
+	return pagination.Slice([]device.Device{{ID: "a"}, {ID: "b"}}, r.Limit, r.Offset), nil
 }
-func (s *parityDeviceSpy) AddDevice(_ context.Context, id string, _ *storage.DeviceWebhookConfig) (*device.Device, error) {
-	s.added = id
-	return &device.Device{ID: id}, nil
+func (s *parityDeviceSpy) AddDevice(_ context.Context, r device.AddRequest) (*device.Device, error) {
+	s.added = r.DeviceID
+	return &device.Device{ID: r.DeviceID}, nil
 }
 func (s *parityDeviceSpy) RemoveDevice(_ context.Context, id string) error {
 	s.removed = id
@@ -136,8 +136,8 @@ func (s *parityUserSpy) IsOnWhatsApp(_ context.Context, r user.CheckRequest) (us
 	s.phone = r.Phone
 	return user.CheckResponse{IsOnWhatsApp: true}, nil
 }
-func (s *parityUserSpy) MyListNewsletter(context.Context) (user.MyListNewsletterResponse, error) {
-	return user.MyListNewsletterResponse{Data: []types.NewsletterMetadata{{}, {}}}, nil
+func (s *parityUserSpy) MyListNewsletter(_ context.Context, r pagination.Request) (user.MyListNewsletterResponse, error) {
+	return pagination.Slice([]newsletter.Metadata{{}, {}}, r.Limit, r.Offset), nil
 }
 
 type parityGroupSpy struct {
@@ -151,8 +151,8 @@ func (s *parityGroupSpy) SetGroupPhoto(_ context.Context, r group.SetGroupPhotoR
 	s.removed = r.Photo == nil
 	return "mock-photo", nil
 }
-func (s *parityGroupSpy) GetGroupParticipants(_ context.Context, r group.GetGroupParticipantsRequest) (group.GetGroupParticipantsResponse, error) {
-	return group.GetGroupParticipantsResponse{GroupID: r.GroupID, Participants: []group.GroupParticipant{{JID: "a"}, {JID: "b"}, {JID: "c"}}}, nil
+func (s *parityGroupSpy) ExportGroupParticipants(_ context.Context, id string) (group.GroupParticipantsExport, error) {
+	return group.GroupParticipantsExport{GroupID: id, Participants: []group.GroupParticipant{{JID: "a"}, {JID: "b"}, {JID: "c"}}}, nil
 }
 
 type parityNewsletterSpy struct {
@@ -347,12 +347,12 @@ func TestNativePerCallOverrideDoesNotRetargetSubscription(t *testing.T) {
 	data := parityStore(t)
 	resolver := nativeTestResolver{"a": pairedTestDevice("a", "111"), "b": pairedTestDevice("b", "222")}
 	sendSpy := &paritySendSpy{}
-	h := NewNativeHandler(Deps{Data: data, Send: sendSpy}, resolver, func(r *http.Request) (string, error) {
+	h := NewNativeHandler(Deps{Data: data, Send: sendSpy}, resolver, func(r *http.Request) (oauth.HTTPPrincipal, error) {
 		u, p, ok := r.BasicAuth()
 		if !ok || p != "test-password" {
-			return "", errors.New("denied")
+			return oauth.HTTPPrincipal{}, errors.New("denied")
 		}
-		return u, nil
+		return oauth.HTTPPrincipal{Key: u}, nil
 	}, `Basic realm="test"`, []string{"https://trusted.example"})
 	srv := httptest.NewServer(h)
 	t.Cleanup(func() { _ = h.Close(context.Background()); srv.Close() })

@@ -1,6 +1,9 @@
 package mcp
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"slices"
+)
 
 func schemaObject(raw string) map[string]any {
 	var schema map[string]any
@@ -22,8 +25,11 @@ func schemaProperties(schema map[string]any) map[string]any {
 func schemaEnum(schema map[string]any, field string, values ...string) {
 	p := schemaProperties(schema)[field].(map[string]any)
 	current := p["enum"].([]any)
-	for _, v := range values {
-		current = append(current, v)
+	for _, value := range values {
+		// Strict validators refuse a schema that repeats an enum value.
+		if !slices.Contains(current, any(value)) {
+			current = append(current, value)
+		}
 	}
 	p["enum"] = current
 }
@@ -161,9 +167,11 @@ const historySchema = `{
 const parityNewsletterSchema = `{
  "type":"object","additionalProperties":false,"required":["action"],
  "properties":{
-  "action":{"type":"string","enum":["list","get_messages","download_media","unfollow","follow","info","directory","messages","message_updates","live_updates_subscribe","live_updates_unsubscribe","live_updates_list"]},
+  "action":{"type":"string","enum":["list","get_messages","download_media","create","mute","unmute","unfollow","follow","info","directory","messages","message_updates","live_updates_subscribe","live_updates_unsubscribe","live_updates_list"]},
   "device_id":{"type":"string","maxLength":256},
   "newsletter_id":{"type":"string","minLength":1,"maxLength":256},
+  "name":{"type":"string","minLength":1,"description":"create: channel name"},
+  "description":{"type":"string","description":"create: channel description"},
   "invite":{"type":"string","maxLength":256},
   "view":{"type":"string","enum":["RECOMMENDED","TRENDING","POPULAR","NEW","FEATURED"]},
   "search_text":{"type":"string","maxLength":256},
@@ -180,7 +188,8 @@ const parityNewsletterSchema = `{
   "inline":{"type":"boolean","default":true}
  },
  "allOf":[
-  {"if":{"properties":{"action":{"enum":["get_messages","download_media","unfollow","follow","messages","message_updates","live_updates_subscribe","live_updates_unsubscribe"]}}},"then":{"required":["newsletter_id"]}},
+  {"if":{"properties":{"action":{"enum":["get_messages","download_media","mute","unmute","unfollow","follow","messages","message_updates","live_updates_subscribe","live_updates_unsubscribe"]}}},"then":{"required":["newsletter_id"]}},
+  {"if":{"properties":{"action":{"const":"create"}}},"then":{"required":["name"]}},
   {"if":{"properties":{"action":{"const":"download_media"}}},"then":{"required":["server_id"]}},
   {"if":{"properties":{"action":{"const":"info"}}},"then":{"oneOf":[{"required":["newsletter_id"]},{"required":["invite"]}]}},
   {"if":{"properties":{"action":{"const":"message_updates"}}},"then":{"required":["after"]}},

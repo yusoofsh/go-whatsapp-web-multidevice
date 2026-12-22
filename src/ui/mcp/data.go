@@ -20,6 +20,7 @@ import (
 	domainMessage "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/message"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/mcpstore"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp/oauth"
 	mcpg "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -29,6 +30,9 @@ func dataDevice(ctx context.Context) (string, error) {
 	d, ok := whatsapp.DeviceFromContext(ctx)
 	if !ok || d == nil || d.JID() == "" {
 		return "", errors.New("select a paired device to access MCP data")
+	}
+	if grant, ok := oauth.MCPGrant(ctx); ok && !grant.AllowsDevice(d.ID()) {
+		return "", fmt.Errorf("device %s is not allowed for this OAuth client", d.ID())
 	}
 	return d.JID(), nil
 }
@@ -112,6 +116,9 @@ func registerDataTools(s *server.MCPServer, data *mcpstore.Store, resolver devic
 		return mcpg.NewToolResultStructured(page, fmt.Sprintf("%d events; next_cursor=%d", len(page.Events), page.NextCursor)), nil
 	})
 	s.AddResource(mcpg.NewResource(mcpstore.EventResource, "WhatsApp events", mcpg.WithMIMEType("application/json")), func(ctx context.Context, r mcpg.ReadResourceRequest) ([]mcpg.ResourceContents, error) {
+		if err := requireReadScope(ctx); err != nil {
+			return nil, err
+		}
 		device, err := dataDevice(ctx)
 		if err != nil {
 			return nil, err
@@ -127,6 +134,9 @@ func registerDataTools(s *server.MCPServer, data *mcpstore.Store, resolver devic
 		return []mcpg.ResourceContents{mcpg.TextResourceContents{URI: r.Params.URI, MIMEType: "application/json", Text: string(b)}}, nil
 	})
 	s.AddResourceTemplate(mcpg.NewResourceTemplate("whatsapp://media/{media_id}", "Private attachment"), func(ctx context.Context, r mcpg.ReadResourceRequest) ([]mcpg.ResourceContents, error) {
+		if err := requireReadScope(ctx); err != nil {
+			return nil, err
+		}
 		device, err := dataDevice(ctx)
 		if err != nil {
 			return nil, err

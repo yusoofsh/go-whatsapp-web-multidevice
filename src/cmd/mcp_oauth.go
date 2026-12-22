@@ -1,15 +1,17 @@
 package cmd
 
 import (
-	"crypto/subtle"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
 	uimcp "github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp"
 	mcpoauth "github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp/oauth"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/rest/middleware"
 	"github.com/gofiber/fiber/v3"
 	"github.com/spf13/viper"
 )
@@ -37,7 +39,7 @@ func init() {
 		&config.McpOAuthDBURI,
 		"mcp-oauth-db-uri",
 		config.McpOAuthDBURI,
-		"SQLite URI for OAuth clients, authorization codes, and tokens",
+		"OAuth storage URI (keeps an existing storages/oauth.db, otherwise defaults to PostgreSQL DB_URI or file:storages/oauth.db)",
 	)
 	rootCmd.PersistentFlags().StringVar(
 		&config.McpOAuthEdgeIdentity,
@@ -96,7 +98,7 @@ func loadMcpOAuthEnvConfig() {
 	}
 	if flag := flags.Lookup("mcp-oauth-edge-audience"); flag == nil || !flag.Changed {
 		if value := strings.TrimSpace(viper.GetString("mcp_oauth_edge_audience")); value != "" {
-			config.McpOAuthEdgeAudience = splitCommaTrimmed(value)
+			config.McpOAuthEdgeAudience = splitComma(value)
 		}
 	}
 }
@@ -126,46 +128,68 @@ func mcpOAuthEdgeIdentityConfig() (*mcpoauth.EdgeIdentityConfig, error) {
 	}, nil
 }
 
+func mcpOAuthStorageURI() (string, error) {
+	if uri := strings.TrimSpace(config.McpOAuthDBURI); uri != "" {
+		return uri, nil
+	}
+	return defaultStoreURI(mcpoauth.DefaultStorageURI)
+}
+
 // registerMcpOAuth must run before the application's global Basic Auth
 // middleware is installed so standards discovery, authorization, registration,
 // and token endpoints remain reachable by OAuth clients.
-func registerMcpOAuth(app *fiber.App, dm *whatsapp.DeviceManager) (*mcpoauth.Server, bool, error) {
-	if !config.McpEnabled || !config.McpOAuthEnabled {
-		return nil, false, nil
+func registerMcpOAuth(app *fiber.App, dm *whatsapp.DeviceManager, deps uimcp.Deps, basicAccounts basicAuthAccounts) (*mcpoauth.Server, error) {
+	accounts, err := oauthConsentAccounts(basicAccounts)
+	if err != nil {
+		return nil, err
 	}
-
+	// Token subjects are consent accounts, so the roster must name those.
+	usernames := slices.Collect(maps.Keys(accounts))
+	uri, err := mcpOAuthStorageURI()
+	if err != nil {
+		return nil, err
+	}
+	if !config.McpEnabled || !config.McpOAuthEnabled {
+		if strings.TrimSpace(config.McpOAuthEdgeIdentity) != "" {
+			return nil, nil // Edge subjects are not local accounts.
+		}
+		return nil, mcpoauth.RevokeStoredGrants(uri, usernames)
+	}
 	edgeIdentity, err := mcpOAuthEdgeIdentityConfig()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-
-	var validateCredential mcpoauth.CredentialValidator
-	if len(oauthConsentCredentials()) > 0 {
-		validateCredential, err = mcpOAuthCredentialValidator(oauthConsentCredentials())
-		if err != nil {
-			return nil, false, err
+	for username, password := range accounts {
+		if username == "" || password == "" {
+			return nil, errors.New("MCP OAuth requires a non-empty username and password")
 		}
 	}
+	var validateCredential mcpoauth.CredentialValidator
+	if len(accounts) > 0 {
+		validateCredential = accounts.validate
+	}
 	if validateCredential == nil && edgeIdentity == nil {
-		return nil, false, errors.New("MCP OAuth requires APP_BASIC_AUTH, MCP_OAUTH_CONSENT_AUTH, or MCP_OAUTH_EDGE_IDENTITY")
+		return nil, errors.New("MCP OAuth requires APP_BASIC_AUTH, MCP_OAUTH_CONSENT_AUTH, or MCP_OAUTH_EDGE_IDENTITY")
 	}
 
 	resourceURL := strings.TrimSpace(config.McpOAuthResourceURL)
 	if resourceURL == "" {
 		resourceURL, err = mcpoauth.DefaultResourceURL(config.McpOAuthIssuerURL, config.AppBasePath)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 	}
 
 	oauthServer, err := mcpoauth.New(mcpoauth.Config{
 		IssuerURL:    config.McpOAuthIssuerURL,
 		ResourceURL:  resourceURL,
-		StorageURI:   config.McpOAuthDBURI,
+		StorageURI:   uri,
+		Usernames:    usernames,
+		DeviceIDs:    deviceIDs(dm),
 		EdgeIdentity: edgeIdentity,
 	}, validateCredential)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
 	// Apply the same failed-credential budget to the OAuth authorization form
@@ -193,46 +217,44 @@ func registerMcpOAuth(app *fiber.App, dm *whatsapp.DeviceManager) (*mcpoauth.Ser
 		mcpAuth = wrapMCPBasicAuthLimiter(mcpAuth, validateCredential, basicLimiter)
 	}
 	useMcpOAuthMiddleware(mcpRouter, mcpAuth)
-	uimcp.Register(mcpRouter, dm, runtimeMcpDeps())
+	uimcp.Register(mcpRouter, dm, deps)
 
-	return oauthServer, true, nil
+	return oauthServer, nil
 }
 
 // useMcpOAuthMiddleware limits the OAuth-or-Basic challenge to the MCP
 // transport. Mounting it on an empty-prefix group also intercepts unrelated
 // REST/UI routes registered later and replaces their normal Basic challenge.
 func useMcpOAuthMiddleware(router fiber.Router, auth fiber.Handler) {
-	router.Use("/mcp", auth)
+	router.Use("/mcp", auth, middleware.BrowserOriginGuard(), middleware.IdempotencyKey())
 }
 
-// oauthConsentCredentials are the accounts accepted on the OAuth consent form.
+// deviceIDs offers the registered device slots on the OAuth consent page.
+func deviceIDs(dm *whatsapp.DeviceManager) func() []string {
+	if dm == nil {
+		return nil
+	}
+	return func() []string {
+		devices := dm.ListDevices()
+		ids := make([]string, 0, len(devices))
+		for _, device := range devices {
+			ids = append(ids, device.ID())
+		}
+		return ids
+	}
+}
+
+// oauthConsentAccounts are the accounts accepted on the OAuth consent form.
 // MCP_OAUTH_CONSENT_AUTH lets a deployment run without APP_BASIC_AUTH, for
 // example when an edge proxy such as Cloudflare Access authenticates the web
 // app, while still allowing new MCP OAuth clients to be authorized.
-func oauthConsentCredentials() []string {
-	if len(config.McpOAuthConsentAuth) > 0 {
-		return config.McpOAuthConsentAuth
+func oauthConsentAccounts(basic basicAuthAccounts) (basicAuthAccounts, error) {
+	if len(config.McpOAuthConsentAuth) == 0 {
+		return basic, nil
 	}
-	return config.AppBasicAuthCredential
-}
-
-func mcpOAuthCredentialValidator(credentials []string) (mcpoauth.CredentialValidator, error) {
-	if len(credentials) == 0 {
-		return nil, errors.New("MCP OAuth requires APP_BASIC_AUTH credentials")
+	accounts, err := parseBasicAuthAccounts(config.McpOAuthConsentAuth)
+	if err != nil {
+		return nil, fmt.Errorf("MCP_OAUTH_CONSENT_AUTH: %w", err)
 	}
-	accounts := make(map[string]string, len(credentials))
-	for _, credential := range credentials {
-		parts := strings.Split(credential, ":")
-		if len(parts) != 2 || parts[0] == "" {
-			return nil, fmt.Errorf("basic auth is not valid, use <user>:<secret>")
-		}
-		accounts[parts[0]] = parts[1]
-	}
-	return func(username, password string) bool {
-		expected, ok := accounts[username]
-		if !ok {
-			return false
-		}
-		return subtle.ConstantTimeCompare([]byte(password), []byte(expected)) == 1
-	}, nil
+	return accounts, nil
 }

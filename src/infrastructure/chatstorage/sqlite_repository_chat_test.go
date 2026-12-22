@@ -106,7 +106,8 @@ func TestStoreChatReplayKeepsGroupName(t *testing.T) {
 	newer := time.Date(2026, time.September, 6, 12, 0, 0, 0, time.UTC)
 	storeChatWithTimer(t, repo, groupJID.String(), "Family", newer, weekTimer)
 
-	name := repo.GetChatNameWithPushName(groupJID, groupJID.String(), "", "Family (synced subject)")
+	// A replay without a subject falls back to a placeholder.
+	name := "Group " + groupJID.User
 	if err := repo.StoreChat(&domainChatStorage.Chat{
 		DeviceID:        timerDeviceID,
 		JID:             groupJID.String(),
@@ -146,10 +147,10 @@ func TestCreateMessageStoresReportedTimerOnly(t *testing.T) {
 		Text:        proto.String("disappears"),
 		ContextInfo: &waE2E.ContextInfo{Expiration: proto.Uint32(weekTimer)},
 	}}
-	if err := repo.CreateMessage(ctx, message("ephemeral-1", start, ephemeral)); err != nil {
+	if err := whatsapp.StoreMessageEvent(ctx, repo, message("ephemeral-1", start, ephemeral)); err != nil {
 		t.Fatalf("create ephemeral message: %v", err)
 	}
-	if err := repo.CreateMessage(ctx, message("plain-1", start.Add(time.Minute), &waE2E.Message{Conversation: proto.String("no context")})); err != nil {
+	if err := whatsapp.StoreMessageEvent(ctx, repo, message("plain-1", start.Add(time.Minute), &waE2E.Message{Conversation: proto.String("no context")})); err != nil {
 		t.Fatalf("create plain message: %v", err)
 	}
 

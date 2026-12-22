@@ -19,6 +19,7 @@ import (
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/mcpstore"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp/oauth"
 	"github.com/google/uuid"
 	mcpg "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -26,7 +27,11 @@ import (
 
 type nativeScopeKey struct{}
 type nativeIdentityKey struct{}
-type nativeIdentity struct{ principal, device string }
+
+// nativeIdentity owns a session. The grant is part of it, so a token with other
+// permissions or devices cannot reuse a session opened by a broader one.
+type nativeIdentity struct{ principal, device, grant string }
+
 type nativeSession struct {
 	identity   nativeIdentity
 	touched    time.Time
@@ -42,7 +47,7 @@ type NativeHandler struct {
 	transport       *server.StreamableHTTPServer
 	mcp             *server.MCPServer
 	resolver        deviceResolver
-	auth            func(*http.Request) (string, error)
+	auth            func(*http.Request) (oauth.HTTPPrincipal, error)
 	challenge       string
 	origins         map[string]bool
 	hosts           map[string]bool
@@ -53,7 +58,7 @@ type NativeHandler struct {
 	closed          bool
 }
 
-func NewNativeHandler(deps Deps, resolver deviceResolver, auth func(*http.Request) (string, error), challenge string, origins []string) *NativeHandler {
+func NewNativeHandler(deps Deps, resolver deviceResolver, auth func(*http.Request) (oauth.HTTPPrincipal, error), challenge string, origins []string) *NativeHandler {
 	h := &NativeHandler{resolver: resolver, auth: auth, challenge: challenge, origins: make(map[string]bool), hosts: make(map[string]bool), sessions: make(map[string]*nativeSession)}
 	for _, origin := range origins {
 		if origin != "" && origin != "*" {
@@ -90,11 +95,11 @@ func NewNativeHandler(deps Deps, resolver deviceResolver, auth func(*http.Reques
 			req, _ := http.NewRequest(http.MethodPost, "http://localhost/mcp", nil)
 			req.Header.Set("Authorization", s.AuthHeader)
 			owner, err := h.auth(req)
-			if err != nil || owner != s.Owner || h.resolver == nil {
+			if err != nil || owner.Key != s.Owner || h.resolver == nil || (owner.Grant != nil && !owner.Grant.Allows(oauth.ScopeRead)) {
 				return false
 			}
 			d, _, err := h.resolver.ResolveDevice(s.DeviceHeader)
-			return err == nil && d != nil && d.JID() == s.Device
+			return err == nil && d != nil && d.JID() == s.Device && (owner.Grant == nil || owner.Grant.AllowsDevice(d.ID()))
 		})
 		if err != nil {
 			logrus.Error("MCP Events initialization failed; capability disabled")
@@ -155,7 +160,7 @@ func (h *NativeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	principal, err := h.auth(r)
-	if err != nil || principal == "" {
+	if err != nil || principal.Key == "" {
 		if rateLimited, ok := err.(interface{ RetryAfter() time.Duration }); ok {
 			retryAfter := int64((rateLimited.RetryAfter() + time.Second - 1) / time.Second)
 			if retryAfter < 1 {
@@ -169,10 +174,25 @@ func (h *NativeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	identity := nativeIdentity{principal: principal}
-	ctx := r.Context()
+	identity := nativeIdentity{principal: principal.Key}
+	if principal.Grant != nil {
+		identity.grant = principal.Grant.String()
+	}
+	ctx := principal.Context(r.Context())
+	if inlineMediaAuthenticated(ctx) {
+		ctx = context.WithValue(ctx, inlineMediaAuthKey{}, true)
+	}
 	if h.resolver != nil {
-		d, _, err := h.resolver.ResolveDevice(strings.TrimSpace(r.Header.Get("X-Device-Id")))
+		requested := strings.TrimSpace(r.Header.Get("X-Device-Id"))
+		d, _, err := h.resolver.ResolveDevice(requested)
+		if err == nil && d != nil && principal.Grant != nil && !principal.Grant.AllowsDevice(d.ID()) {
+			if requested != "" {
+				http.Error(w, "device not allowed for this OAuth client", http.StatusForbidden)
+				return
+			}
+			// The default device is outside the grant. Tools can still name an allowed one.
+			d = nil
+		}
 		if err == nil && d != nil {
 			identity.device = d.JID()
 			if identity.device == "" {
@@ -236,6 +256,10 @@ func (h *NativeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if strings.HasPrefix(envelope.Method, "events/") && h.events != nil {
+				if err := requireReadScope(ctx); err != nil {
+					h.rpcError(w, envelope.ID, err.Error())
+					return
+				}
 				deviceHeader := r.Header.Get("X-Device-Id")
 				if d, ok := whatsapp.DeviceFromContext(ctx); ok && d != nil {
 					deviceHeader = d.ID()
@@ -270,6 +294,10 @@ func (h *NativeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// resolveDeviceContext. It does not mutate the authenticated
 			// session identity used for GET/resources/subscriptions.
 			if envelope.Method == "resources/subscribe" || envelope.Method == "resources/unsubscribe" {
+				if err := requireReadScope(ctx); err != nil {
+					h.rpcError(w, envelope.ID, err.Error())
+					return
+				}
 				if envelope.Params.URI != mcpstore.EventResource || identity.device == "" || strings.HasPrefix(identity.device, "unpaired:") {
 					h.rpcError(w, envelope.ID, "only whatsapp://events for a paired device supports subscriptions")
 					return
@@ -312,7 +340,7 @@ func (h *NativeHandler) rpcError(w http.ResponseWriter, id any, message string) 
 	_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": id, "error": map[string]any{"code": -32602, "message": message}})
 }
 func (h *NativeHandler) subscription(ctx context.Context, uri string, value bool) {
-	if uri != mcpstore.EventResource {
+	if uri != mcpstore.EventResource || requireReadScope(ctx) != nil {
 		return
 	}
 	session := server.ClientSessionFromContext(ctx)

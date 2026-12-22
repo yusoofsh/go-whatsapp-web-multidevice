@@ -9,12 +9,10 @@ import (
 	domain "github.com/aldinokemal/go-whatsapp-web-multidevice/domains/chatstorage"
 )
 
-var _ domain.IArchiveRepository = (*SQLiteRepository)(nil)
+var _ domain.IArchiveRepository = (*SQLRepository)(nil)
 
-const archiveColumns = messageColumns
-
-func archiveWhere(f domain.ArchiveFilter) (string, []any) {
-	clauses := []string{"device_id = ?"}
+func archiveWhere(f domain.ArchiveFilter) (sqlTemplate, []any) {
+	clauses := []sqlTemplate{"device_id = ?"}
 	args := []any{f.DeviceID}
 	if f.ChatJID != "" {
 		clauses = append(clauses, "chat_jid = ?")
@@ -31,11 +29,11 @@ func archiveWhere(f domain.ArchiveFilter) (string, []any) {
 	}
 	if f.StartTime != nil {
 		clauses = append(clauses, "timestamp >= ?")
-		args = append(args, *f.StartTime)
+		args = append(args, formatMessageTime(*f.StartTime))
 	}
 	if f.EndTime != nil {
 		clauses = append(clauses, "timestamp <= ?")
-		args = append(args, *f.EndTime)
+		args = append(args, formatMessageTime(*f.EndTime))
 	}
 	if f.MediaOnly {
 		clauses = append(clauses, "COALESCE(media_type,'') NOT IN ('','call')")
@@ -52,11 +50,11 @@ func archiveWhere(f domain.ArchiveFilter) (string, []any) {
 		clauses = append(clauses, "is_from_me = ?")
 		args = append(args, *f.IsFromMe)
 	}
-	return strings.Join(clauses, " AND "), args
+	return joinSQL(clauses, " AND "), args
 }
 
-func (r *SQLiteRepository) readArchiveRows(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]*domain.Message, error) {
-	rows, err := tx.QueryContext(ctx, query, args...)
+func (r *SQLRepository) readArchiveRows(ctx context.Context, tx *sql.Tx, query sqlTemplate, args ...any) ([]*domain.Message, error) {
+	rows, err := r.bind(query).queryContext(ctx, tx, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +70,7 @@ func (r *SQLiteRepository) readArchiveRows(ctx context.Context, tx *sql.Tx, quer
 	return result, rows.Err()
 }
 
-func (r *SQLiteRepository) QueryArchive(ctx context.Context, f domain.ArchiveFilter) ([]*domain.Message, int64, error) {
+func (r *SQLRepository) QueryArchive(ctx context.Context, f domain.ArchiveFilter) ([]*domain.Message, int64, error) {
 	if err := f.Validate(); err != nil {
 		return nil, 0, err
 	}
@@ -83,14 +81,14 @@ func (r *SQLiteRepository) QueryArchive(ctx context.Context, f domain.ArchiveFil
 	defer tx.Rollback()
 	where, args := archiveWhere(f)
 	var total int64
-	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM messages WHERE "+where, args...).Scan(&total); err != nil {
+	if err = tx.QueryRowContext(ctx, r.bind("SELECT COUNT(*) FROM messages WHERE "+where).text, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
-	order := " DESC"
+	var order sqlTemplate = " DESC"
 	if f.Asc {
 		order = " ASC"
 	}
-	query := "SELECT " + archiveColumns + " FROM messages WHERE " + where + " ORDER BY timestamp" + order + ", chat_jid" + order + ", id" + order + " LIMIT ? OFFSET ?"
+	query := "SELECT " + r.messageProjection() + " FROM messages WHERE " + where + " ORDER BY timestamp" + order + ", chat_jid" + order + ", id" + order + " LIMIT ? OFFSET ?"
 	args = append(args, f.Limit, f.Offset)
 	result, err := r.readArchiveRows(ctx, tx, query, args...)
 	if err != nil {
@@ -116,7 +114,7 @@ func (r *SQLiteRepository) QueryArchive(ctx context.Context, f domain.ArchiveFil
 	return result, total, nil
 }
 
-func (r *SQLiteRepository) ContextArchive(ctx context.Context, device, chat, id string, before, after int) ([]*domain.Message, *domain.Message, []*domain.Message, error) {
+func (r *SQLRepository) ContextArchive(ctx context.Context, device, chat, id string, before, after int) ([]*domain.Message, *domain.Message, []*domain.Message, error) {
 	if strings.TrimSpace(device) == "" || strings.TrimSpace(chat) == "" || strings.TrimSpace(id) == "" || len(device) > 256 || len(chat) > 256 || len(id) > 256 || before < 0 || before > 100 || after < 0 || after > 100 {
 		return nil, nil, nil, errors.New("device, chat, message_id and context windows 0..100 are required")
 	}
@@ -125,22 +123,23 @@ func (r *SQLiteRepository) ContextArchive(ctx context.Context, device, chat, id 
 		return nil, nil, nil, err
 	}
 	defer tx.Rollback()
-	anchor, err := r.scanMessage(tx.QueryRowContext(ctx, "SELECT "+archiveColumns+" FROM messages WHERE device_id=? AND chat_jid=? AND id=?", device, chat, id))
+	anchor, err := r.scanMessage(tx.QueryRowContext(ctx, r.bind("SELECT "+r.messageProjection()+" FROM messages WHERE device_id=? AND chat_jid=? AND id=?").text, device, chat, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil, domain.ErrArchiveAnchorNotFound
 	}
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	anchorTime := formatMessageTime(anchor.Timestamp)
 	prev, next := make([]*domain.Message, 0), make([]*domain.Message, 0)
 	if before > 0 {
-		prev, err = r.readArchiveRows(ctx, tx, "SELECT "+archiveColumns+" FROM messages WHERE device_id=? AND chat_jid=? AND (timestamp<? OR (timestamp=? AND id<?)) ORDER BY timestamp DESC,id DESC LIMIT ?", device, chat, anchor.Timestamp, anchor.Timestamp, id, before)
+		prev, err = r.readArchiveRows(ctx, tx, "SELECT "+r.messageProjection()+" FROM messages WHERE device_id=? AND chat_jid=? AND (timestamp<? OR (timestamp=? AND id<?)) ORDER BY timestamp DESC,id DESC LIMIT ?", device, chat, anchorTime, anchorTime, id, before)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 	}
 	if after > 0 {
-		next, err = r.readArchiveRows(ctx, tx, "SELECT "+archiveColumns+" FROM messages WHERE device_id=? AND chat_jid=? AND (timestamp>? OR (timestamp=? AND id>?)) ORDER BY timestamp ASC,id ASC LIMIT ?", device, chat, anchor.Timestamp, anchor.Timestamp, id, after)
+		next, err = r.readArchiveRows(ctx, tx, "SELECT "+r.messageProjection()+" FROM messages WHERE device_id=? AND chat_jid=? AND (timestamp>? OR (timestamp=? AND id>?)) ORDER BY timestamp ASC,id ASC LIMIT ?", device, chat, anchorTime, anchorTime, id, after)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -158,7 +157,7 @@ func (r *SQLiteRepository) ContextArchive(ctx context.Context, device, chat, id 
 	return prev, anchor, next, nil
 }
 
-func (r *SQLiteRepository) CoverageArchive(ctx context.Context, device, chat string) (domain.ArchiveCoverage, error) {
+func (r *SQLRepository) CoverageArchive(ctx context.Context, device, chat string) (domain.ArchiveCoverage, error) {
 	out := domain.ArchiveCoverage{ChatJID: chat}
 	if strings.TrimSpace(device) == "" || strings.TrimSpace(chat) == "" || len(device) > 256 || len(chat) > 256 {
 		return out, errors.New("device and chat are required")
@@ -168,22 +167,22 @@ func (r *SQLiteRepository) CoverageArchive(ctx context.Context, device, chat str
 		return out, err
 	}
 	defer tx.Rollback()
-	err = tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(CASE WHEN COALESCE(media_type,'') NOT IN ('','call') THEN 1 ELSE 0 END),0) FROM messages WHERE device_id=? AND chat_jid=?`, device, chat).Scan(&out.MessageCount, &out.MediaCount)
+	err = tx.QueryRowContext(ctx, r.bind(`SELECT COUNT(*),COALESCE(SUM(CASE WHEN COALESCE(media_type,'') NOT IN ('','call') THEN 1 ELSE 0 END),0) FROM messages WHERE device_id=? AND chat_jid=?`).text, device, chat).Scan(&out.MessageCount, &out.MediaCount)
 	if err != nil {
 		return out, err
 	}
 	if out.MessageCount > 0 {
-		oldest, e := r.scanMessage(tx.QueryRowContext(ctx, "SELECT "+archiveColumns+" FROM messages WHERE device_id=? AND chat_jid=? ORDER BY timestamp ASC,id ASC LIMIT 1", device, chat))
+		oldest, e := r.scanMessage(tx.QueryRowContext(ctx, r.bind("SELECT "+r.messageProjection()+" FROM messages WHERE device_id=? AND chat_jid=? ORDER BY timestamp ASC,id ASC LIMIT 1").text, device, chat))
 		if e != nil {
 			return out, e
 		}
-		newest, e := r.scanMessage(tx.QueryRowContext(ctx, "SELECT "+archiveColumns+" FROM messages WHERE device_id=? AND chat_jid=? ORDER BY timestamp DESC,id DESC LIMIT 1", device, chat))
+		newest, e := r.scanMessage(tx.QueryRowContext(ctx, r.bind("SELECT "+r.messageProjection()+" FROM messages WHERE device_id=? AND chat_jid=? ORDER BY timestamp DESC,id DESC LIMIT 1").text, device, chat))
 		if e != nil {
 			return out, e
 		}
 		out.OldestTimestamp = &oldest.Timestamp
 		out.NewestTimestamp = &newest.Timestamp
-		anchor, e := r.scanMessage(tx.QueryRowContext(ctx, "SELECT "+archiveColumns+" FROM messages WHERE device_id=? AND chat_jid=? AND COALESCE(media_type,'')!='call' ORDER BY timestamp ASC,id ASC LIMIT 1", device, chat))
+		anchor, e := r.scanMessage(tx.QueryRowContext(ctx, r.bind("SELECT "+r.messageProjection()+" FROM messages WHERE device_id=? AND chat_jid=? AND COALESCE(media_type,'')!='call' ORDER BY timestamp ASC,id ASC LIMIT 1").text, device, chat))
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
 			return out, e
 		}

@@ -16,7 +16,7 @@ func (r *deviceChatStorage) archiveBackend(device string) (domain.IArchiveReposi
 	if device == "" || (r.deviceID != "" && device != r.deviceID) {
 		return nil, "", errors.New("archive device scope does not match storage wrapper")
 	}
-	backend, ok := r.base.(domain.IArchiveRepository)
+	backend, ok := r.IChatStorageRepository.(domain.IArchiveRepository)
 	if !ok {
 		return nil, "", errors.New("archive queries are unavailable for this storage backend")
 	}

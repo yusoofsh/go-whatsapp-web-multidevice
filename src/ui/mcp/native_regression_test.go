@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp/oauth"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -119,12 +120,12 @@ func regressionFixture(t *testing.T) (*mcpstore.Store, *NativeHandler, *nativeTe
 	require.NoError(t, err)
 	resolver := nativeTestResolver{"a": regressionPairedDevice("a", "111"), "b": regressionPairedDevice("b", "222")}
 	send := &stubSendService{}
-	h := NewNativeHandler(Deps{Data: data, Send: send, Chat: &stubChatService{}, User: &stubUserService{}}, resolver, func(r *http.Request) (string, error) {
+	h := NewNativeHandler(Deps{Data: data, Send: send, Chat: &stubChatService{}, User: &parityUserSpy{}}, resolver, func(r *http.Request) (oauth.HTTPPrincipal, error) {
 		u, p, ok := r.BasicAuth()
 		if !ok || p != "test-secret" {
-			return "", errors.New("bad auth")
+			return oauth.HTTPPrincipal{}, errors.New("bad auth")
 		}
-		return u, nil
+		return oauth.HTTPPrincipal{Key: u}, nil
 	}, `Basic realm="test"`, []string{"https://wa.example.test"})
 	srv := httptest.NewServer(h)
 	t.Cleanup(func() {
@@ -247,6 +248,7 @@ func TestNativeNotificationsAndDurableCursor(t *testing.T) {
 				}
 			}
 		}
+		_ = scan.Err() // Closing the stream ends the scan.
 	}()
 	_, err = data.Append(context.Background(), mcpstore.Event{DeviceID: "222@s.whatsapp.net", Type: "message", MessageID: "other"})
 	require.NoError(t, err)

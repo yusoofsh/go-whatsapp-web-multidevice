@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.26.8-alpine3.23 AS builder
+FROM golang:1.28rc1-alpine3.25@sha256:f62017a298229283c5a023ccb5eb77c8d22bfd33641d24e8fcd40f969cdaf981 AS builder
 RUN apk add --no-cache gcc musl-dev
 WORKDIR /build
 COPY src/go.mod src/go.sum ./
@@ -7,7 +7,7 @@ RUN go mod download
 COPY src/ ./
 RUN CGO_ENABLED=1 go build -trimpath -ldflags='-w -s' -o /app/whatsapp .
 
-FROM alpine:3.23
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache ca-certificates tzdata ffmpeg libwebp-tools poppler-utils su-exec \
     && addgroup -g 20000 gowa \
     && adduser -D -u 20001 -G gowa gowauser
