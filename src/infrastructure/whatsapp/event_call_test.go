@@ -54,7 +54,8 @@ func TestHandlerCallStateEventsForward(t *testing.T) {
 			got := captureDeviceWebhooks(t)
 			inst := &DeviceInstance{id: "slot-call", jid: "6285555555555@s.whatsapp.net", createdAt: time.Now()}
 
-			go handler(context.Background(), inst, tt.evt)
+			ctx := context.Background()
+			go handler(ctx, inst, tt.evt)
 
 			delivered := recvWebhook(t, got)
 			assert.Equal(t, tt.event, delivered.body["event"])

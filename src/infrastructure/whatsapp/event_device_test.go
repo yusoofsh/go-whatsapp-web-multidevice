@@ -331,7 +331,8 @@ func TestHandlerConnectionEventsForward(t *testing.T) {
 				inst.client = &whatsmeow.Client{EnableAutoReconnect: true, Store: &store.Device{ID: &jid}}
 			}
 
-			go handler(context.Background(), inst, tt.evt)
+			ctx := context.Background()
+			go handler(ctx, inst, tt.evt)
 
 			delivered := recvWebhook(t, got)
 			assert.Equal(t, EventTypeDeviceDisconnected, delivered.body["event"])
@@ -345,7 +346,8 @@ func TestHandlerStreamReplacedForwardsDisconnect(t *testing.T) {
 	got := captureDeviceWebhooks(t)
 	inst := &DeviceInstance{id: "slot-replaced", jid: "6284444444444@s.whatsapp.net", createdAt: time.Now()}
 
-	go handler(context.Background(), inst, &events.StreamReplaced{})
+	ctx := context.Background()
+	go handler(ctx, inst, &events.StreamReplaced{})
 
 	assert.Equal(t, "DEVICE_STREAM_REPLACED", recvBroadcast(t).Code)
 	delivered := recvWebhook(t, got)

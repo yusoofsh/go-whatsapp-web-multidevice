@@ -148,6 +148,7 @@ func TestNativeMCPStreamingAndOwnership(t *testing.T) {
 				}
 			}
 		}
+		_ = scanner.Err() // Closing the stream ends the scan.
 	}()
 	result, _ := nativeRPC(t, srv.Client(), srv.URL, "alice", session, "a", "resources/subscribe", map[string]any{"uri": mcpstore.EventResource})
 	require.Nil(t, result["error"])

@@ -5,7 +5,7 @@ FROM scratch AS voip-assets
 ############################
 # STEP 1 build executable binary
 ############################
-FROM golang:1.27.5-alpine3.25@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
+FROM golang:1.28rc1-alpine3.25@sha256:f62017a298229283c5a023ccb5eb77c8d22bfd33641d24e8fcd40f969cdaf981 AS builder
 RUN apk add --no-cache gcc musl-dev gcompat
 WORKDIR /whatsapp
 
@@ -27,7 +27,7 @@ RUN --mount=type=bind,from=voip-assets,target=/assets \
 #############################
 # Use the multi-platform index so a cached single-platform tag cannot
 # supply a different architecture than the worker and server.
-FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 RUN apk add --no-cache ffmpeg libwebp-tools poppler-utils tzdata su-exec
 
 # BusyBox adduser rejects uid == gid when that gid already exists as a group; use distinct ids.

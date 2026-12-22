@@ -248,6 +248,7 @@ func TestNativeNotificationsAndDurableCursor(t *testing.T) {
 				}
 			}
 		}
+		_ = scan.Err() // Closing the stream ends the scan.
 	}()
 	_, err = data.Append(context.Background(), mcpstore.Event{DeviceID: "222@s.whatsapp.net", Type: "message", MessageID: "other"})
 	require.NoError(t, err)

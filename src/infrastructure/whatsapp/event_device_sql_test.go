@@ -152,7 +152,8 @@ func TestRestrictionsPauseAccountBlasts(t *testing.T) {
 		b := domain.Blast{ID: "test", DeviceID: "sibling", Account: jid.ToNonAD().String(), Name: "Notice", MessageType: "text", IntervalSeconds: 2}
 		require.NoError(t, repo.CreateBlast(&b, []domain.BlastRecipient{{Row: 2, Phone: "12025550123", Message: "test"}}))
 		done := make(chan struct{})
-		go func() { defer close(done); wa.HandleDeviceEventForTest(context.Background(), inst, event) }()
+		ctx := context.Background()
+		go func() { defer close(done); wa.HandleDeviceEventForTest(ctx, inst, event) }()
 		select {
 		case <-websocket.Broadcast:
 		case <-time.After(3 * time.Second):
