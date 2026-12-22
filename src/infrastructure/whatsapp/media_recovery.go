@@ -23,8 +23,9 @@ var ErrMediaRetrySkipped = errors.New("the phone left an earlier re-upload reque
 // asking the phone to re-upload it, then downloads it once from the new direct
 // path through whatsmeow's media hosts. The phone can re-upload a slightly
 // different copy than the file first sent, so the download is authenticated
-// with the message's media key rather than the original hashes, and the new
-// location and hashes are stored so later downloads take the normal path.
+// with the message's media key rather than the original encrypted hash, and the
+// new location and hashes are stored so later downloads take the normal path.
+// A copy that whatsmeow could not verify by itself is returned but not stored.
 //
 // Recover waits for the phone for up to DefaultMediaRetryTimeout. The answer
 // arrives on the device event loop, so Recover must not be called from an
@@ -71,7 +72,11 @@ func (r ExpiredMediaRecovery) Recover(ctx context.Context, client *whatsmeow.Cli
 		return utils.ExtractedMedia{}, fmt.Errorf("download after re-upload failed: %w; original download error: %w", err, downloadErr)
 	}
 	if !bytes.Equal(reuploaded.FileEncSHA256, message.FileEncSHA256) {
-		logrus.Warnf("Phone re-uploaded a copy of message %s that differs from the original file; accepted after HMAC validation", message.ID)
+		logrus.Warnf("Phone re-uploaded a copy of message %s that differs from the original file; accepted after validation", message.ID)
+	}
+	if reuploaded.Nonstandard {
+		// The stored hashes and key label could not verify this copy again.
+		return reuploaded.ExtractedMedia, nil
 	}
 
 	r.storeRecoveredMedia(message, domainChatStorage.MessageMedia{

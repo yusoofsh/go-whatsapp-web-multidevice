@@ -31,6 +31,7 @@ type fakeMediaCDN struct {
 	reuploadCalls int
 	fetchCalls    int
 	fetchFailures int
+	nonstandard   bool
 	onReupload    func()
 	reuploadErr   error
 	fetchErr      error
@@ -71,7 +72,7 @@ func (c *fakeMediaCDN) install(service *serviceMessage) {
 			return utils.ReuploadedMedia{}, fmt.Errorf("unexpected direct path %q", directPath)
 		}
 		extracted, err := writeFakeMedia(storageLocation)
-		return utils.ReuploadedMedia{ExtractedMedia: extracted, FileSHA256: c.freshSHA256, FileEncSHA256: c.freshEncSHA, FileLength: 4}, err
+		return utils.ReuploadedMedia{ExtractedMedia: extracted, FileSHA256: c.freshSHA256, FileEncSHA256: c.freshEncSHA, FileLength: 4, Nonstandard: c.nonstandard}, err
 	}
 }
 
@@ -196,6 +197,19 @@ func TestDownloadMediaKeepsOriginalErrorWhenReuploadedFileIsRejected(t *testing.
 	require.ErrorIs(t, err, whatsmeow.ErrMediaDownloadFailedWith403)
 	require.ErrorIs(t, err, utils.ErrInvalidReuploadedMediaHMAC)
 	require.Equal(t, cdn.expiredPath, storedExpiredImage(t, f).DirectPath, "a rejected file must not be recorded")
+}
+
+func TestDownloadMediaDoesNotRecordNonstandardCopy(t *testing.T) {
+	f, cdn := newMediaRetryFixture(t)
+	cdn.nonstandard = true
+
+	for want := 1; want <= 2; want++ {
+		response, err := downloadExpiredImage(f)
+		require.NoError(t, err)
+		require.NotEmpty(t, response.FilePath)
+		require.Equal(t, want, cdn.reuploadCalls, "the normal path cannot verify this copy, so each download asks the phone")
+		require.Equal(t, cdn.expiredPath, storedExpiredImage(t, f).DirectPath)
+	}
 }
 
 func TestDownloadMediaRetriesRecoveryAfterFailedDownload(t *testing.T) {
