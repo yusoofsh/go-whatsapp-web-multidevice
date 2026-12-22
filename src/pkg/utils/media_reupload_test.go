@@ -79,6 +79,65 @@ func TestDecryptAuthenticatedMediaRejectsShortFile(t *testing.T) {
 	require.ErrorIs(t, err, whatsmeow.ErrTooShortFile)
 }
 
+func TestDecryptReuploadedMedia(t *testing.T) {
+	mediaKey := []byte("0123456789abcdef0123456789abcdef")
+	otherKey := []byte("fedcba9876543210fedcba9876543210")
+	plaintext := []byte("bank statement exported as a document")
+	sum := sha256.Sum256(plaintext)
+	seal := func(key []byte, label whatsmeow.MediaType) []byte {
+		return encryptTestMedia(t, plaintext, key, label)
+	}
+	withoutMAC := func(file []byte) []byte { return file[:len(file)-mediaHMACLength] }
+	brokenMAC := seal(mediaKey, whatsmeow.MediaDocument)
+	brokenMAC[len(brokenMAC)-1] ^= 0xFF
+
+	for _, tc := range []struct {
+		name        string
+		file        []byte
+		plainHash   []byte
+		nonstandard bool
+		wantErr     error
+	}{
+		{"own label", seal(mediaKey, whatsmeow.MediaDocument), nil, false, nil},
+		{"label of an earlier image upload", seal(mediaKey, whatsmeow.MediaImage), nil, true, nil},
+		{"HMAC missing, plaintext hash matches", withoutMAC(seal(mediaKey, whatsmeow.MediaDocument)), sum[:], true, nil},
+		{"HMAC wrong, plaintext hash matches", brokenMAC, sum[:], true, nil},
+		{"not encrypted, plaintext hash matches", plaintext, sum[:], true, nil},
+		{"HMAC wrong, no plaintext hash", brokenMAC, nil, false, ErrInvalidReuploadedMediaHMAC},
+		{"HMAC wrong, other plaintext hash", brokenMAC, make([]byte, sha256.Size), false, ErrInvalidReuploadedMediaHMAC},
+		{"other media key", seal(otherKey, whatsmeow.MediaDocument), sum[:], false, ErrInvalidReuploadedMediaHMAC},
+		{"not encrypted, other plaintext hash", plaintext, make([]byte, sha256.Size), false, ErrInvalidReuploadedMediaHMAC},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			document := &waE2E.DocumentMessage{MediaKey: mediaKey, FileSHA256: tc.plainHash}
+			data, nonstandard, err := decryptReuploadedMedia(bytes.Clone(tc.file), document, whatsmeow.MediaDocument)
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, tc.nonstandard, nonstandard)
+			if tc.wantErr == nil {
+				require.Equal(t, plaintext, data)
+			} else {
+				require.Nil(t, data)
+			}
+		})
+	}
+}
+
+func TestDownloadReuploadedMediaDescribesRejectedFile(t *testing.T) {
+	encrypted := encryptTestMedia(t, make([]byte, 100), []byte("fedcba9876543210fedcba9876543210"), whatsmeow.MediaDocument)
+	downloader := &fakeMediaDownloader{hosts: []string{"cdn.example"}, responses: map[string]func() (*http.Response, error){"cdn.example": okResponse(encrypted)}}
+	document := &waE2E.DocumentMessage{
+		MediaKey:   []byte("0123456789abcdef0123456789abcdef"),
+		FileLength: proto.Uint64(100),
+	}
+
+	_, err := downloadReuploadedMedia(t.Context(), downloader, "/v/secret-path.enc?oh=token", document, t.TempDir())
+
+	require.ErrorIs(t, err, ErrInvalidReuploadedMediaHMAC)
+	require.ErrorContains(t, err, "type document, received 122 bytes, expected 122, 10 after the last AES block, same encrypted file as the original: false")
+	require.NotContains(t, err.Error(), "secret-path")
+	require.NotContains(t, err.Error(), "token")
+}
+
 // fakeMediaDownloader plays whatsmeow's media hosts.
 type fakeMediaDownloader struct {
 	hosts     []string

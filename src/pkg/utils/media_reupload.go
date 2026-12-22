@@ -25,8 +25,8 @@ const (
 	aesBlockSize = 16
 )
 
-// ErrInvalidReuploadedMediaHMAC means the re-uploaded file was not encrypted
-// with the message's media key, so it cannot be trusted.
+// ErrInvalidReuploadedMediaHMAC means neither the message's media key nor its
+// plaintext hash vouches for the re-uploaded file, so it cannot be trusted.
 var ErrInvalidReuploadedMediaHMAC = errors.New("re-uploaded media failed HMAC validation")
 
 var errFileTooLarge = errors.New("file size exceeds the maximum download limit")
@@ -38,6 +38,9 @@ type ReuploadedMedia struct {
 	FileSHA256    []byte
 	FileEncSHA256 []byte
 	FileLength    uint64
+	// Nonstandard marks a file that whatsmeow's own download cannot verify, so
+	// its location must not replace the stored one.
+	Nonstandard bool
 }
 
 // mediaDownloader is the part of whatsmeow's internals used to fetch media
@@ -52,7 +55,8 @@ type mediaDownloader interface {
 // copy than the file first sent, which whatsmeow's Download rejects because
 // the hashes no longer match the message. The file is instead authenticated
 // with the HMAC derived from the message's media key, which only the message
-// participants hold, and its hashes are computed from the downloaded copy.
+// participants hold, or else with the original plaintext hash. Its own hashes
+// are computed from the downloaded copy.
 // The request goes through whatsmeow's media hosts and HTTP client, so
 // WHATSAPP_PROXY and whatsmeow's request headers apply.
 func DownloadReuploadedMedia(ctx context.Context, client *whatsmeow.Client, directPath string, mediaFile whatsmeow.DownloadableMessage, storageLocation string) (ReuploadedMedia, error) {
@@ -81,8 +85,11 @@ func downloadReuploadedMedia(ctx context.Context, downloader mediaDownloader, di
 	// Hash before decrypting: cbcutil.Decrypt works in place on this buffer.
 	fileEncSHA256 := sha256.Sum256(encrypted)
 
-	data, err := decryptAuthenticatedMedia(encrypted, mediaFile.GetMediaKey(), mediaType)
+	data, nonstandard, err := decryptReuploadedMedia(encrypted, mediaFile, mediaType)
 	if err != nil {
+		if errors.Is(err, ErrInvalidReuploadedMediaHMAC) {
+			err = fmt.Errorf("%w (%s)", err, describeReuploadedMedia(encrypted, fileEncSHA256[:], mediaFile, mediaType))
+		}
 		return ReuploadedMedia{}, err
 	}
 	if inlineType := inlineMediaType(ctx); inlineType != "" && len(data) > InlineMediaMaxBytes {
@@ -99,6 +106,7 @@ func downloadReuploadedMedia(ctx context.Context, downloader mediaDownloader, di
 		FileSHA256:     fileSHA256[:],
 		FileEncSHA256:  fileEncSHA256[:],
 		FileLength:     uint64(len(data)),
+		Nonstandard:    nonstandard,
 	}, nil
 }
 
@@ -181,6 +189,84 @@ var reuploadedMediaMMSType = map[whatsmeow.MediaType]string{
 	whatsmeow.MediaDocument: "document",
 }
 
+// reuploadedMediaKeyLabels are the key labels tried after the message's own.
+// A client that reuses an earlier upload keeps the label of that upload.
+var reuploadedMediaKeyLabels = []whatsmeow.MediaType{
+	whatsmeow.MediaImage,
+	whatsmeow.MediaVideo,
+	whatsmeow.MediaAudio,
+	whatsmeow.MediaDocument,
+}
+
+// decryptReuploadedMedia decrypts a re-uploaded file. A file is accepted only
+// when one of two values from the end-to-end encrypted message vouches for it:
+// the media key, through the HMAC under any known key label, or else the
+// plaintext SHA-256, for an upload whose HMAC is absent or does not match.
+// nonstandard is false only for the message's own label with a valid HMAC.
+func decryptReuploadedMedia(encrypted []byte, mediaFile whatsmeow.DownloadableMessage, mediaType whatsmeow.MediaType) (data []byte, nonstandard bool, err error) {
+	mediaKey := mediaFile.GetMediaKey()
+	// A failed attempt leaves the buffer untouched: the HMAC is checked first.
+	data, hmacErr := decryptAuthenticatedMedia(encrypted, mediaKey, mediaType)
+	if !errors.Is(hmacErr, ErrInvalidReuploadedMediaHMAC) {
+		return data, false, hmacErr
+	}
+	labels := []whatsmeow.MediaType{mediaType}
+	for _, label := range reuploadedMediaKeyLabels {
+		if label == mediaType {
+			continue
+		}
+		labels = append(labels, label)
+		data, err := decryptAuthenticatedMedia(encrypted, mediaKey, label)
+		if !errors.Is(err, ErrInvalidReuploadedMediaHMAC) {
+			return data, true, err
+		}
+	}
+
+	wantSHA256 := mediaFile.GetFileSHA256()
+	if len(wantSHA256) != sha256.Size {
+		return nil, false, hmacErr
+	}
+	if sum := sha256.Sum256(encrypted); bytes.Equal(sum[:], wantSHA256) {
+		return encrypted, true, nil
+	}
+	// Whatever follows the last whole AES block is not ciphertext.
+	ciphertext := encrypted[:len(encrypted)-len(encrypted)%aesBlockSize]
+	for _, label := range labels {
+		if data := decryptMatchingPlaintext(ciphertext, mediaKey, wantSHA256, label); data != nil {
+			return data, true, nil
+		}
+	}
+	return nil, false, hmacErr
+}
+
+// decryptMatchingPlaintext returns the decrypted file only if its SHA-256 is
+// the one in the original message, and nil otherwise.
+func decryptMatchingPlaintext(ciphertext, mediaKey, wantSHA256 []byte, mediaType whatsmeow.MediaType) []byte {
+	iv, cipherKey, _ := reuploadedMediaKeys(mediaKey, mediaType)
+	// cbcutil.Decrypt works in place, and another label may still need the file.
+	data, err := cbcutil.Decrypt(cipherKey, iv, bytes.Clone(ciphertext))
+	if err != nil {
+		return nil
+	}
+	if sum := sha256.Sum256(data); !bytes.Equal(sum[:], wantSHA256) {
+		return nil
+	}
+	return data
+}
+
+// describeReuploadedMedia summarizes a rejected file for the error message. It
+// holds sizes and comparisons only, never keys, hashes, paths or content.
+func describeReuploadedMedia(encrypted, fileEncSHA256 []byte, mediaFile whatsmeow.DownloadableMessage, mediaType whatsmeow.MediaType) string {
+	expected := "unknown"
+	if sized, ok := mediaFile.(interface{ GetFileLength() uint64 }); ok && sized.GetFileLength() > 0 {
+		padded := (sized.GetFileLength()/aesBlockSize + 1) * aesBlockSize
+		expected = fmt.Sprint(padded + mediaHMACLength)
+	}
+	return fmt.Sprintf("type %s, received %d bytes, expected %s, %d after the last AES block, same encrypted file as the original: %t, content %s",
+		reuploadedMediaMMSType[mediaType], len(encrypted), expected, len(encrypted)%aesBlockSize,
+		bytes.Equal(fileEncSHA256, mediaFile.GetFileEncSHA256()), http.DetectContentType(encrypted))
+}
+
 // decryptAuthenticatedMedia validates the trailing HMAC and decrypts the file,
 // without comparing it to the hashes recorded in the original message.
 func decryptAuthenticatedMedia(encrypted, mediaKey []byte, mediaType whatsmeow.MediaType) ([]byte, error) {
@@ -208,9 +294,7 @@ func decryptAuthenticatedMedia(encrypted, mediaKey []byte, mediaType whatsmeow.M
 
 // authenticatedMediaKeys verifies the ciphertext before in-place decryption.
 func authenticatedMediaKeys(ciphertext io.Reader, mac, mediaKey []byte, mediaType whatsmeow.MediaType) (iv, cipherKey []byte, err error) {
-	// mediaType is whatsmeow's HKDF info label, e.g. "WhatsApp Image Keys".
-	expanded := hkdfutil.SHA256(mediaKey, nil, []byte(mediaType), 112)
-	iv, cipherKey, macKey := expanded[:16], expanded[16:48], expanded[48:80]
+	iv, cipherKey, macKey := reuploadedMediaKeys(mediaKey, mediaType)
 	h := hmac.New(sha256.New, macKey)
 	h.Write(iv)
 	if _, err = io.Copy(h, ciphertext); err != nil {
@@ -220,4 +304,11 @@ func authenticatedMediaKeys(ciphertext io.Reader, mac, mediaKey []byte, mediaTyp
 		return nil, nil, whatsmeow.ErrInvalidMediaHMAC
 	}
 	return iv, cipherKey, nil
+}
+
+// reuploadedMediaKeys derives the file keys from the media key. mediaType is
+// whatsmeow's HKDF info label, e.g. "WhatsApp Image Keys".
+func reuploadedMediaKeys(mediaKey []byte, mediaType whatsmeow.MediaType) (iv, cipherKey, macKey []byte) {
+	expanded := hkdfutil.SHA256(mediaKey, nil, []byte(mediaType), 112)
+	return expanded[:16], expanded[16:48], expanded[48:80]
 }
