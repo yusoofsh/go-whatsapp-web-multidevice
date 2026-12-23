@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/basicauth"
 	"github.com/sirupsen/logrus"
@@ -241,16 +242,49 @@ func (l *basicAuthFailureLimiter) evictOldestLocked() {
 	}
 }
 
+// basicAuthForwardedPeers lists the peers whose X-Forwarded-For is trustworthy
+// for a throttle identity: the operator's reverse proxies, plus the bundled
+// native MCP gateway, which forwards REST traffic to this app from its own
+// listener address.
+func basicAuthForwardedPeers() []string {
+	peers := config.AppTrustedProxies
+	if !config.McpStreamingEnabled {
+		return peers
+	}
+	return append(append([]string{}, peers...), gatewayForwardHost())
+}
+
+// basicAuthClientKey is the throttle identity of a Fiber request. X-Forwarded-For
+// is read only when the immediate peer is one of basicAuthForwardedPeers. Those
+// hops append the address they saw, so the rightmost entry that is not itself
+// such a peer is the client that reached them: anything a client wrote sits to
+// its left and can never be selected. Every other peer is used as-is.
 func basicAuthClientKey(c fiber.Ctx) string {
-	if ip := basicAuthClientIP(c.IP()); ip != "" {
-		return ip
-	}
+	peer := ""
 	if addr := c.RequestCtx().RemoteAddr(); addr != nil {
-		if ip := basicAuthClientIP(addr.String()); ip != "" {
-			return ip
-		}
+		peer = addr.String()
 	}
-	return "unknown"
+	peerIP := basicAuthClientIP(peer)
+	if peerIP == "" {
+		return "unknown"
+	}
+	trusted := basicAuthForwardedPeers()
+	if !trustedProxyIP(peerIP, trusted) {
+		return peerIP
+	}
+
+	forwarded := make([]string, 0, 4)
+	for _, line := range c.Request().Header.PeekAll(fiber.HeaderXForwardedFor) {
+		forwarded = append(forwarded, strings.Split(string(line), ",")...)
+	}
+	for i := len(forwarded) - 1; i >= 0; i-- {
+		candidate := basicAuthClientIP(forwarded[i])
+		if candidate == "" || trustedProxyIP(candidate, trusted) {
+			continue
+		}
+		return candidate
+	}
+	return peerIP
 }
 
 func basicAuthHTTPClientKey(r *http.Request, trustedProxies []string) string {
