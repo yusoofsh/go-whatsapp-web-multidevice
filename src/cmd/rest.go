@@ -31,6 +31,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/logger"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
+	"github.com/valyala/fasthttp"
 )
 
 // rootCmd represents the base command when called without any subcommands
@@ -213,6 +214,93 @@ func (svc services) flushShutdownPauses(parent context.Context) error {
 	}
 }
 
+// unauthenticatedBodyLimit bounds the body of a request whose credentials the
+// app cannot verify. fasthttp buffers a body before any middleware runs, so
+// without this an unauthenticated client could make the process hold the
+// application-wide limit (WhatsappSettingMaxVideoSize, 100 MB by default) per
+// request. The bound sits far above the payloads the routes that authenticate
+// themselves accept (Chatwoot webhooks, OAuth requests).
+const unauthenticatedBodyLimit = 2 << 20
+
+// bodyLimitTokenLookupTimeout bounds the OAuth token lookup the header-time
+// check performs, so a stalled store cannot hold the connection open.
+const bodyLimitTokenLookupTimeout = 5 * time.Second
+
+// authorizationForBodyLimit returns the check that decides whether an
+// Authorization header carries credentials this process verifies, and so may
+// use the application-wide body limit. It accepts what the middleware accepts:
+// the app's own Basic accounts, the accounts the MCP OAuth consent form takes,
+// and an OAuth access token. A missing, malformed or wrong credential of any
+// other shape is capped. The check only reads credentials — it never records a
+// failure, so the Basic failure budget stays with the middleware that answers
+// the request.
+func authorizationForBodyLimit(accounts basicAuthAccounts, oauthServer *mcpoauth.Server) (func([]byte) bool, error) {
+	// The MCP route also accepts the consent accounts, which differ from
+	// APP_BASIC_AUTH when MCP_OAUTH_CONSENT_AUTH is set, so a large MCP upload
+	// may carry those.
+	consent, err := oauthConsentAccounts(accounts)
+	if err != nil {
+		return nil, err
+	}
+	return func(raw []byte) bool {
+		header := string(raw)
+		scheme, username, password, parsed := parseBasicAuthorization(header)
+		switch scheme {
+		case "basic":
+			auth := strings.TrimSpace(header)
+			// Match the shape Fiber's Basic parser accepts — one space after the
+			// scheme, no whitespace in the credential — so this check never
+			// accepts a header the middleware would refuse. Both comparisons are
+			// constant time.
+			if !parsed || len(auth) < 7 || !strings.EqualFold(auth[:5], "basic") ||
+				auth[5] != ' ' || strings.ContainsAny(auth[6:], " \t") {
+				return false
+			}
+			return verifyBasicCredential(accounts, username, password) ||
+				(consent != nil && consent.validate(username, password))
+		case "bearer":
+			if oauthServer == nil {
+				return false
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), bodyLimitTokenLookupTimeout)
+			defer cancel()
+			_, err := oauthServer.AuthenticateHTTP(ctx, header, nil)
+			return err == nil
+		default:
+			return false
+		}
+	}, nil
+}
+
+// limitUnauthenticatedBodies lowers MaxRequestBodySize in fasthttp immediately
+// after the headers are received, before the body is buffered. accepted reports
+// whether the Authorization header carries credentials this process verifies; a
+// nil accepted leaves the application-wide limit in place, which is what a
+// deployment that authenticates through an edge proxy and sends no credential
+// of its own needs. The cap only ever lowers the limit, so a route that set a
+// smaller one keeps it.
+func limitUnauthenticatedBodies(app *fiber.App, accepted func([]byte) bool) {
+	if accepted == nil {
+		return
+	}
+	previous := app.Server().HeaderReceived
+	app.Server().HeaderReceived = func(header *fasthttp.RequestHeader) fasthttp.RequestConfig {
+		var cfg fasthttp.RequestConfig
+		if previous != nil {
+			cfg = previous(header)
+		}
+		// Repeated Authorization lines are malformed; the middleware refuses
+		// them, so they never carry credentials worth a large body.
+		if values := header.PeekAll(fiber.HeaderAuthorization); len(values) == 1 && accepted(values[0]) {
+			return cfg
+		}
+		if cfg.MaxRequestBodySize == 0 || cfg.MaxRequestBodySize > unauthenticatedBodyLimit {
+			cfg.MaxRequestBodySize = unauthenticatedBodyLimit
+		}
+		return cfg
+	}
+}
+
 // buildRESTApp mounts the production routes without listening or connecting devices.
 func buildRESTApp(ctx context.Context, svc services) (*fiber.App, *mcpoauth.Server, error) {
 	app := fiber.New(restFiberConfig())
@@ -283,6 +371,18 @@ func buildRESTApp(ctx context.Context, svc services) (*fiber.App, *mcpoauth.Serv
 	}
 	if oauthServer != nil {
 		app.Hooks().OnPostShutdown(func(error) error { return oauthServer.Close() })
+	}
+
+	// Refuse a body the app cannot verify before fasthttp buffers it, so a junk
+	// Authorization header cannot buy the application-wide limit. Installed
+	// after the OAuth routes so their own, smaller cap is never raised, and only
+	// when the app authenticates with credentials of its own.
+	if len(accounts) > 0 {
+		accepted, err := authorizationForBodyLimit(accounts, oauthServer)
+		if err != nil {
+			return nil, nil, fmt.Errorf("initialize body limit: %w", err)
+		}
+		limitUnauthenticatedBodies(app, accepted)
 	}
 
 	if len(accounts) > 0 {
