@@ -121,10 +121,7 @@ func startNativeMcpGateway(deps uimcp.Deps, dm *whatsapp.DeviceManager, oauthSer
 	origins := append([]string{}, config.AppCORSAllowedOrigins...)
 	origins = append(origins, uimcp.PublicOrigin(config.McpOAuthIssuerURL))
 	handler := uimcp.NewNativeHandler(deps, dm, authenticate, challenge, origins)
-	targetHost := config.AppHost
-	if targetHost == "" || targetHost == "0.0.0.0" || targetHost == "::" {
-		targetHost = "127.0.0.1"
-	}
+	targetHost := gatewayForwardHost()
 	target := &url.URL{Scheme: "http", Host: net.JoinHostPort(targetHost, config.AppPort)}
 	proxy := httputil.NewSingleHostReverseProxy(target)
 	route := config.AppBasePath + "/mcp"
@@ -165,4 +162,15 @@ func startNativeMcpGateway(deps uimcp.Deps, dm *whatsapp.DeviceManager, oauthSer
 			}
 		})
 	}, nil
+}
+
+// gatewayForwardHost is the host the native MCP gateway proxies to: the app's
+// own listener, resolved to loopback when the app binds every interface.
+func gatewayForwardHost() string {
+	switch host := config.AppHost; host {
+	case "", "0.0.0.0", "::":
+		return "127.0.0.1"
+	default:
+		return host
+	}
 }
