@@ -19,6 +19,7 @@ import (
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/mcpstore"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/deviceapi"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp/oauth"
 	"github.com/google/uuid"
 	mcpg "github.com/mark3labs/mcp-go/mcp"
@@ -99,7 +100,8 @@ func NewNativeHandler(deps Deps, resolver deviceResolver, auth func(*http.Reques
 				return false
 			}
 			d, _, err := h.resolver.ResolveDevice(s.DeviceHeader)
-			return err == nil && d != nil && d.JID() == s.Device && (owner.Grant == nil || owner.Grant.AllowsDevice(d.ID()))
+			return err == nil && d != nil && d.JID() == s.Device && (owner.Grant == nil || owner.Grant.AllowsDevice(d.ID())) &&
+				deviceapi.CheckDevice(owner.Context(context.Background()), d) == nil
 		})
 		if err != nil {
 			logrus.Error("MCP Events initialization failed; capability disabled")
@@ -179,13 +181,26 @@ func (h *NativeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		identity.grant = principal.Grant.String()
 	}
 	ctx := principal.Context(r.Context())
-	if inlineMediaAuthenticated(ctx) {
+	keyGrant, keyed := deviceapi.Grant(ctx)
+	if keyed || inlineMediaAuthenticated(ctx) {
 		ctx = context.WithValue(ctx, inlineMediaAuthKey{}, true)
+	}
+	// A device key is bound to its one slot, as withDeviceAccess does on Fiber.
+	if keyed && (h.resolver == nil || len(keyGrant.Devices) != 1 || len(r.Header.Values("X-Device-Id")) > 1) {
+		http.Error(w, deviceapi.ErrAccessDenied.Error(), http.StatusForbidden)
+		return
 	}
 	if h.resolver != nil {
 		requested := strings.TrimSpace(r.Header.Get("X-Device-Id"))
+		if keyed && requested == "" {
+			requested = keyGrant.Devices[0]
+		}
 		d, _, err := h.resolver.ResolveDevice(requested)
-		if err == nil && d != nil && principal.Grant != nil && !principal.Grant.AllowsDevice(d.ID()) {
+		if keyed && (err != nil || d == nil) {
+			http.Error(w, deviceapi.ErrAccessDenied.Error(), http.StatusForbidden)
+			return
+		}
+		if !keyed && err == nil && d != nil && principal.Grant != nil && !principal.Grant.AllowsDevice(d.ID()) {
 			if requested != "" {
 				http.Error(w, "device not allowed for this OAuth client", http.StatusForbidden)
 				return
@@ -194,11 +209,23 @@ func (h *NativeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			d = nil
 		}
 		if err == nil && d != nil {
-			identity.device = d.JID()
-			if identity.device == "" {
-				identity.device = "unpaired:" + d.ID()
+			if denied := deviceapi.CheckDevice(ctx, d); denied != nil {
+				if errors.Is(denied, deviceapi.ErrUnavailable) {
+					http.Error(w, denied.Error(), http.StatusServiceUnavailable)
+					return
+				}
+				if keyed {
+					http.Error(w, denied.Error(), http.StatusForbidden)
+					return
+				}
+				// Only its key reaches a protected slot: bind no device.
+			} else {
+				identity.device = d.JID()
+				if identity.device == "" {
+					identity.device = "unpaired:" + d.ID()
+				}
+				ctx = deviceapi.Bind(ctx, d)
 			}
-			ctx = whatsapp.ContextWithDevice(ctx, d)
 		} else if r.Header.Get("X-Device-Id") != "" {
 			http.Error(w, "unknown device", 400)
 			return

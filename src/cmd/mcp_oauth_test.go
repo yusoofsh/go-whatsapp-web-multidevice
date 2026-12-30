@@ -137,7 +137,7 @@ func TestMcpOAuthStartupGrantLifecycle(t *testing.T) {
 			startActive := func() {
 				t.Helper()
 				config.McpEnabled, config.McpOAuthEnabled = true, true
-				srv, err := registerMcpOAuth(fiber.New(), nil, uimcp.Deps{}, all)
+				srv, err := registerMcpOAuth(fiber.New(), nil, uimcp.Deps{}, all, nil)
 				require.NoError(t, err)
 				require.NotNil(t, srv)
 				require.NoError(t, srv.Close())
@@ -180,7 +180,7 @@ func TestMcpOAuthStartupGrantLifecycle(t *testing.T) {
 			}
 			config.McpEnabled, config.McpOAuthEnabled = tc.mcp, tc.oauth
 			app := fiber.New()
-			srv, err := registerMcpOAuth(app, nil, uimcp.Deps{}, tc.accounts)
+			srv, err := registerMcpOAuth(app, nil, uimcp.Deps{}, tc.accounts, nil)
 			if tc.failRevoke {
 				require.ErrorContains(t, err, "fixture revoke failure")
 			}
@@ -220,7 +220,7 @@ func TestMcpOAuthStartupGrantLifecycle(t *testing.T) {
 		require.NoError(t, err)
 
 		app := fiber.New()
-		_, err = registerMcpOAuth(app, nil, uimcp.Deps{}, remaining)
+		_, err = registerMcpOAuth(app, nil, uimcp.Deps{}, remaining, nil)
 		require.NoError(t, err)
 		require.Empty(t, app.GetRoutes())
 		var objects string
@@ -232,7 +232,7 @@ func TestMcpOAuthStartupGrantLifecycle(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "storages")
 		config.McpOAuthDBURI = "file:" + filepath.ToSlash(filepath.Join(dir, "oauth.db"))
 		config.McpEnabled, config.McpOAuthEnabled = true, false
-		srv, err := registerMcpOAuth(fiber.New(), nil, uimcp.Deps{}, nil)
+		srv, err := registerMcpOAuth(fiber.New(), nil, uimcp.Deps{}, nil, nil)
 		require.NoError(t, err)
 		require.Nil(t, srv)
 		_, err = os.Stat(dir)
@@ -255,7 +255,7 @@ func TestConsentAccountsAreTheGrantRoster(t *testing.T) {
 		config.McpOAuthDBURI = (&url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(t.TempDir(), "oauth.db"))}).String()
 		config.McpEnabled, config.McpOAuthEnabled = true, true
 		config.McpOAuthConsentAuth = []string{"oauth:consent"}
-		srv, err := registerMcpOAuth(fiber.New(), nil, uimcp.Deps{}, basic)
+		srv, err := registerMcpOAuth(fiber.New(), nil, uimcp.Deps{}, basic, nil)
 		require.NoError(t, err)
 		require.NoError(t, srv.Close())
 		db, err := sql.Open(sqlite.DriverName, config.McpOAuthDBURI)
@@ -271,7 +271,7 @@ func TestConsentAccountsAreTheGrantRoster(t *testing.T) {
 			require.NoError(t, err)
 		}
 		config.McpOAuthEnabled = active
-		srv, err = registerMcpOAuth(fiber.New(), nil, uimcp.Deps{}, basic)
+		srv, err = registerMcpOAuth(fiber.New(), nil, uimcp.Deps{}, basic, nil)
 		require.NoError(t, err)
 		if active {
 			require.NoError(t, srv.Close())
@@ -284,6 +284,6 @@ func TestConsentAccountsAreTheGrantRoster(t *testing.T) {
 
 	config.McpOAuthEnabled = true
 	config.McpOAuthConsentAuth = []string{"oauth:"}
-	_, err := registerMcpOAuth(fiber.New(), nil, uimcp.Deps{}, basic)
+	_, err := registerMcpOAuth(fiber.New(), nil, uimcp.Deps{}, basic, nil)
 	require.Error(t, err, "an empty consent password must not start")
 }

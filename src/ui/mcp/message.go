@@ -14,6 +14,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/mcpstore"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/mediastore"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/deviceapi"
 	mcpg "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -160,7 +161,14 @@ func (h *MessageHandler) handleMessage(ctx context.Context, request mcpg.CallToo
 		if mode == "content" {
 			return inlineMediaResult(ctx, resp), nil
 		}
-		return mcpg.NewToolResultStructured(resp, fmt.Sprintf("Media saved to %s (%s)", resp.FilePath, resp.MediaType)), nil
+		text := fmt.Sprintf("Media saved to %s (%s)", resp.FilePath, resp.MediaType)
+		if resp.FileURL == "" && deviceapi.Active(ctx) {
+			resp.FileURL = deviceapi.StoredFilePath(ctx, resp.FilePath)
+		}
+		if resp.FileURL != "" {
+			text += "\nDownload: " + resp.FileURL
+		}
+		return mcpg.NewToolResultStructured(resp, text), nil
 	default:
 		return mcpg.NewToolResultError(fmt.Sprintf("unknown message action: %s", action)), nil
 	}

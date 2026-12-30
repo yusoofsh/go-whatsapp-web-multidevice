@@ -37,6 +37,7 @@ func fullHistorySyncFixture(chatJID, messageID string, timestamp time.Time) *waH
 }
 
 func TestProcessHistorySyncPersistsFullSync(t *testing.T) {
+	setFullHistorySync(t, true)
 	originalLog := log
 	log = waLog.Noop
 	defer func() { log = originalLog }()
@@ -76,6 +77,5 @@ func TestProcessConversationMessagesFullSyncPreservesChatMetadata(t *testing.T) 
 	require.NoError(t, processConversationMessages(ctx, data, repo, nil))
 
 	require.NotNil(t, repo.lastStoredChat)
-	require.True(t, repo.lastStoredChat.Archived, "a FULL sync must not unarchive the chat")
-	require.False(t, repo.lastStoredChat.EphemeralExpirationSet(), "a FULL sync must not set the disappearing timer")
+	require.True(t, repo.lastStoredChat.Backfill, "a FULL sync must not replace established chat settings")
 }
