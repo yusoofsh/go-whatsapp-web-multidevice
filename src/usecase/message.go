@@ -576,10 +576,27 @@ func (service serviceMessage) DeleteMessage(ctx context.Context, request domainM
 		participant = "0"
 	}
 
+	// Phones index app state by LID. The server accepts a phone-number index, but
+	// no client applies it.
+	indexJID := key.GetRemoteJID()
+	chat, err := types.ParseJID(indexJID)
+	if err != nil {
+		return err
+	}
+	if chat.Server == types.DefaultUserServer && client.Store != nil {
+		lid, err := counterpartJID(ctx, client.Store.LIDs, chat)
+		if err != nil {
+			return err
+		}
+		if !lid.IsEmpty() {
+			indexJID = lid.ToNonAD().String()
+		}
+	}
+
 	patchInfo := appstate.PatchInfo{
 		Type: appstate.WAPatchRegularHigh,
 		Mutations: []appstate.MutationInfo{{
-			Index:   []string{appstate.IndexDeleteMessageForMe, key.GetRemoteJID(), request.MessageID, isFromMe, participant},
+			Index:   []string{appstate.IndexDeleteMessageForMe, indexJID, request.MessageID, isFromMe, participant},
 			Version: 3,
 			Value: &waSyncAction.SyncActionValue{
 				DeleteMessageForMeAction: &waSyncAction.DeleteMessageForMeAction{
