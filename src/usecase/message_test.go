@@ -307,6 +307,26 @@ func TestStarAndDeleteUseStoredMessageIdentity(t *testing.T) {
 	}
 }
 
+func TestDeleteForMeIndexesMappedChatByLID(t *testing.T) {
+	service, repo, ctx := newMessageActionTestService(t, nil)
+	client := whatsapp.ClientFromContext(ctx)
+	client.Store.LIDs = fakeLIDs{lid: types.NewJID("167000000000000", types.HiddenUserServer)}
+	var index []string
+	service.sendAppStateFn = func(_ context.Context, _ *whatsmeow.Client, patch appstate.PatchInfo) error {
+		index = patch.Mutations[0].Index
+		return nil
+	}
+
+	require.NoError(t, service.DeleteMessage(ctx, domainMessage.DeleteRequest{
+		Phone: "628123456789@s.whatsapp.net", MessageID: "message-1",
+	}))
+
+	require.Equal(t, "167000000000000@lid", index[1])
+	message, err := repo.GetMessageByIDAndDevice("device-a@s.whatsapp.net", "message-1")
+	require.NoError(t, err)
+	require.Nil(t, message)
+}
+
 func TestStarAndDeleteRejectOtherDevicesMessage(t *testing.T) {
 	service, repo, ctx := newMessageActionTestService(t, nil)
 	const chat = "628123456789@s.whatsapp.net"
