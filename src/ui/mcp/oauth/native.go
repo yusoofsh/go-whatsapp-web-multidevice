@@ -15,6 +15,8 @@ type HTTPPrincipal struct {
 	Subject string
 	// Grant limits an OAuth caller. Nil means Basic Auth, which has full access.
 	Grant *Grant
+	// Access adds the caller's device key policy. This package cannot import it.
+	Access func(context.Context) context.Context
 }
 
 // Context stores the caller where MCPSubject and MCPGrant read it.
@@ -22,6 +24,9 @@ func (p HTTPPrincipal) Context(ctx context.Context) context.Context {
 	ctx = context.WithValue(ctx, mcpSubjectKey{}, p.Subject)
 	if p.Grant != nil {
 		ctx = context.WithValue(ctx, mcpGrantKey{}, *p.Grant)
+	}
+	if p.Access != nil {
+		ctx = p.Access(ctx)
 	}
 	return ctx
 }

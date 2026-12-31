@@ -20,6 +20,7 @@ import (
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/voip"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/pkg/utils"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/deviceapi"
 	uimcp "github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp"
 	mcpoauth "github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp/oauth"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/rest"
@@ -102,7 +103,8 @@ func restServer(_ *cobra.Command, _ []string) {
 	if err != nil {
 		logrus.WithError(err).Fatal("Failed to build HTTP server")
 	}
-	stopMCP, err := startNativeMcpGateway(runtimeMcpDeps(svc), svc.dm, oauthServer)
+	keys, _ := fiber.GetState[*deviceapi.Policy](app.State(), deviceKeysState)
+	stopMCP, err := startNativeMcpGateway(runtimeMcpDeps(svc), svc.dm, oauthServer, keys)
 	if err != nil {
 		logrus.WithError(err).Fatal("Failed to start native MCP gateway")
 	}
@@ -115,7 +117,10 @@ func restServer(_ *cobra.Command, _ []string) {
 	}
 	go websocket.RunHub()
 
-	workers.Go(func() { helpers.SetAutoConnectAfterBooting(workerCtx, svc.App) })
+	workers.Go(func() {
+		helpers.SetAutoConnectAfterBooting(workerCtx, svc.App)
+		svc.dm.RunReconnectWatchdog(workerCtx)
+	})
 	startPresencePulseSchedulerIfEnabled(workerCtx, svc.dm)
 
 	// Listen in a goroutine so we can trap SIGINT/SIGTERM and drain the
@@ -230,11 +235,11 @@ const bodyLimitTokenLookupTimeout = 5 * time.Second
 // Authorization header carries credentials this process verifies, and so may
 // use the application-wide body limit. It accepts what the middleware accepts:
 // the app's own Basic accounts, the accounts the MCP OAuth consent form takes,
-// and an OAuth access token. A missing, malformed or wrong credential of any
+// an OAuth access token and a device API key. A missing, malformed or wrong credential of any
 // other shape is capped. The check only reads credentials — it never records a
 // failure, so the Basic failure budget stays with the middleware that answers
 // the request.
-func authorizationForBodyLimit(accounts basicAuthAccounts, oauthServer *mcpoauth.Server) (func([]byte) bool, error) {
+func authorizationForBodyLimit(accounts basicAuthAccounts, oauthServer *mcpoauth.Server, keys *deviceapi.Policy) (func([]byte) bool, error) {
 	// The MCP route also accepts the consent accounts, which differ from
 	// APP_BASIC_AUTH when MCP_OAUTH_CONSENT_AUTH is set, so a large MCP upload
 	// may carry those.
@@ -242,8 +247,20 @@ func authorizationForBodyLimit(accounts basicAuthAccounts, oauthServer *mcpoauth
 	if err != nil {
 		return nil, err
 	}
+	probe := newDeviceAccessProbe(keys)
 	return func(raw []byte) bool {
 		header := string(raw)
+		// A device key is never retried as an OAuth token.
+		if _, ok := deviceKeyToken(header); ok {
+			ctx, cancel := context.WithTimeout(context.Background(), bodyLimitTokenLookupTimeout)
+			defer cancel()
+			captured := probe(ctx, []string{header})
+			if captured == nil {
+				return false
+			}
+			_, keyed := deviceapi.Grant(captured)
+			return keyed
+		}
 		scheme, username, password, parsed := parseBasicAuthorization(header)
 		switch scheme {
 		case "basic":
@@ -315,13 +332,27 @@ func buildRESTApp(ctx context.Context, svc services) (*fiber.App, *mcpoauth.Serv
 	if err != nil {
 		return nil, nil, err
 	}
+	keys := deviceapi.New(svc.repo, dm)
+	var keyAdmin *deviceapi.Policy
+	if basicAuthComplete(config.AppBasicAuthCredential) && config.AppStaticsRequireAuth {
+		keyAdmin = keys
+	}
+	if svc.repo != nil {
+		active, err := svc.repo.HasDeviceAPIKeys(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("check device API keys: %w", err)
+		}
+		if active && keyAdmin == nil {
+			return nil, nil, errors.New("device API keys require complete APP_BASIC_AUTH credentials and APP_STATICS_REQUIRE_AUTH=true")
+		}
+	}
+	app.Use(middleware.RequestTimeout(middleware.DefaultRequestTimeout))
 	if config.AppStaticsRequireAuth {
-		app.Use(storedStaticPrefix(), newBasicAuthMiddleware(accounts))
+		app.Use(config.StaticPrefix(), keys.Authenticate(newBasicAuthMiddleware(accounts)), deviceapi.AuthorizeStatic)
 	}
 	registerStoredStatic(app)
 
 	app.Use(middleware.Recovery())
-	app.Use(middleware.RequestTimeout(middleware.DefaultRequestTimeout))
 	if config.AppDebug {
 		app.Use(logger.New())
 	}
@@ -365,7 +396,9 @@ func buildRESTApp(ctx context.Context, svc services) (*fiber.App, *mcpoauth.Serv
 	// OAuth discovery/login/token routes and the OAuth-protected MCP route must
 	// be registered before the global Basic Auth middleware. When OAuth is off,
 	// existing grants are reconciled and MCP is mounted in its historical location below.
-	oauthServer, err := registerMcpOAuth(app, dm, deps, accounts)
+	// The native MCP gateway must share this instance: it signs file links.
+	app.State().Set(deviceKeysState, keys)
+	oauthServer, err := registerMcpOAuth(app, dm, deps, accounts, keys)
 	if err != nil {
 		return nil, nil, fmt.Errorf("initialize MCP OAuth: %w", err)
 	}
@@ -378,17 +411,20 @@ func buildRESTApp(ctx context.Context, svc services) (*fiber.App, *mcpoauth.Serv
 	// after the OAuth routes so their own, smaller cap is never raised, and only
 	// when the app authenticates with credentials of its own.
 	if len(accounts) > 0 {
-		accepted, err := authorizationForBodyLimit(accounts, oauthServer)
+		accepted, err := authorizationForBodyLimit(accounts, oauthServer, keys)
 		if err != nil {
 			return nil, nil, fmt.Errorf("initialize body limit: %w", err)
 		}
 		limitUnauthenticatedBodies(app, accepted)
 	}
 
+	var basic fiber.Handler
 	if len(accounts) > 0 {
 		app.Use(middleware.WebsocketQueryAuth())
-		app.Use(newBasicAuthMiddleware(accounts))
+		basic = newBasicAuthMiddleware(accounts)
 	}
+	app.Use(keys.Authenticate(basic))
+	app.Use(deviceapi.AuthorizeRoute)
 
 	// State-changing browser requests must come from a trusted origin. Routes
 	// registered above (health, stored files, Chatwoot webhooks, OAuth) are
@@ -404,10 +440,10 @@ func buildRESTApp(ctx context.Context, svc services) (*fiber.App, *mcpoauth.Serv
 	}
 
 	// Device management routes (no device_id required)
-	rest.InitRestDevice(apiGroup, svc.Device)
+	rest.InitRestDevice(apiGroup, svc.Device, keyAdmin)
 
 	// App info (version, limits) for standalone UIs; no device required
-	rest.InitRestAppInfo(apiGroup, dm)
+	rest.InitRestAppInfo(apiGroup, dm, keyAdmin != nil)
 
 	// MCP endpoint — same usecase instances as REST, so both surfaces share
 	// one whatsmeow session. With OAuth disabled it keeps the existing global

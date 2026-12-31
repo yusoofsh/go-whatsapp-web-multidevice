@@ -58,6 +58,7 @@ func TestStoreChatReplayZeroKeepsStoredTimerAndNewerTime(t *testing.T) {
 		Name:                "Bob",
 		LastMessageTime:     older,
 		EphemeralExpiration: 0,
+		TimerPending:        true,
 	}); err != nil {
 		t.Fatalf("store replayed chat: %v", err)
 	}
@@ -113,6 +114,7 @@ func TestStoreChatReplayKeepsGroupName(t *testing.T) {
 		JID:             groupJID.String(),
 		Name:            name,
 		LastMessageTime: newer.Add(-24 * time.Hour),
+		TimerPending:    true,
 	}); err != nil {
 		t.Fatalf("store replayed group chat: %v", err)
 	}
@@ -194,6 +196,7 @@ func TestStoreChatConcurrentWritersKeepNewestTime(t *testing.T) {
 					JID:             timerChatJID,
 					Name:            "Bob",
 					LastMessageTime: start.Add(time.Duration(w*writesPerWriter+i+1) * time.Second),
+					TimerPending:    true,
 				})
 			}
 		}()

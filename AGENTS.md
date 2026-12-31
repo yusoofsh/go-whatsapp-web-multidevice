@@ -35,6 +35,9 @@ enabled; both transports share the same device manager and usecases.
 
 ## Task entry points
 
+- [CLI installation and diagnostics](docs/cli.md) use `src/cmd/` and
+  `src/internal/{cli,setup,doctor}/`. Keep offline checks independent of server
+  startup. Use private temporary projects and mock receivers for acceptance tests.
 - DTOs and interfaces: [domains](src/domains/AGENTS.md). Business orchestration:
   [usecases](src/usecase/AGENTS.md). Input rules: [validation](src/validations/AGENTS.md).
 - REST, MCP, and websocket transport: [UI adapters](src/ui/AGENTS.md). For MCP
@@ -103,6 +106,8 @@ enabled; both transports share the same device manager and usecases.
   copying the manifest, so the version tag and the tested image share one digest.
   Deploy by version tag, not by digest or `:latest`.
 - Keep the Docker context restricted to build inputs when adding embedded files.
+  `docker/install-vps.sh` sets up HTTPS on a new server. GOWA Labs runs it from a pinned
+  commit. Run `docker/install-vps-test.sh` only in a disposable container.
 
 ## Cross-layer contracts
 

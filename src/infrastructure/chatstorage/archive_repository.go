@@ -107,7 +107,7 @@ func (r *SQLRepository) QueryArchive(ctx context.Context, f domain.ArchiveFilter
 		if err = ctx.Err(); err != nil {
 			return nil, 0, err
 		}
-		if err = r.loadMessageReactions(f.DeviceID, chat, messages); err != nil {
+		if err = r.loadMessageReactions(&domain.MessageFilter{DeviceID: f.DeviceID, ChatJID: chat}, messages); err != nil {
 			return nil, 0, err
 		}
 	}
@@ -151,7 +151,7 @@ func (r *SQLRepository) ContextArchive(ctx context.Context, device, chat, id str
 		prev[i], prev[j] = prev[j], prev[i]
 	}
 	all := append(append(append([]*domain.Message{}, prev...), anchor), next...)
-	if err = r.loadMessageReactions(device, chat, all); err != nil {
+	if err = r.loadMessageReactions(&domain.MessageFilter{DeviceID: device, ChatJID: chat}, all); err != nil {
 		return nil, nil, nil, err
 	}
 	return prev, anchor, next, nil

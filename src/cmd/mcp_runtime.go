@@ -8,16 +8,20 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/config"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/mcpstore"
 	"github.com/aldinokemal/go-whatsapp-web-multidevice/infrastructure/whatsapp"
+	"github.com/aldinokemal/go-whatsapp-web-multidevice/ui/deviceapi"
 	uimcp "github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp"
 	mcpoauth "github.com/aldinokemal/go-whatsapp-web-multidevice/ui/mcp/oauth"
+	"github.com/gofiber/fiber/v3"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/viper"
+	"github.com/valyala/fasthttp"
 )
 
 var mcpData *mcpstore.Store
@@ -68,7 +72,49 @@ func initializeMcpData() error {
 	}
 	return err
 }
-func startNativeMcpGateway(deps uimcp.Deps, dm *whatsapp.DeviceManager, oauthServer *mcpoauth.Server) (func(), error) {
+
+// deviceKeysState names the Fiber app state holding its device key policy.
+const deviceKeysState = "deviceKeys"
+
+// deviceKeyToken returns the device API key in an Authorization header, parsed
+// as deviceapi.Policy.Authenticate parses it.
+func deviceKeyToken(header string) (string, bool) {
+	scheme, token, _ := strings.Cut(strings.TrimSpace(header), " ")
+	return token, strings.EqualFold(scheme, "Bearer") && strings.HasPrefix(token, deviceapi.Prefix)
+}
+
+// newDeviceAccessProbe runs the Fiber device key check for callers outside the
+// Fiber app. It returns a context holding the resulting access, or nil when the
+// Authorization lines are refused.
+func newDeviceAccessProbe(keys *deviceapi.Policy) func(context.Context, []string) context.Context {
+	const in, out = "probeContext", "probeAccess"
+	app := fiber.New()
+	app.Use(func(c fiber.Ctx) error {
+		if ctx, ok := c.RequestCtx().UserValue(in).(context.Context); ok {
+			c.SetContext(ctx)
+		}
+		return c.Next()
+	}, keys.Authenticate(nil), func(c fiber.Ctx) error {
+		c.RequestCtx().SetUserValue(out, c.Context())
+		return c.SendStatus(http.StatusNoContent)
+	})
+	handle := app.Handler()
+	return func(ctx context.Context, authorization []string) context.Context {
+		var req fasthttp.Request
+		req.SetRequestURI("/")
+		for _, value := range authorization {
+			req.Header.Add(fiber.HeaderAuthorization, value)
+		}
+		var request fasthttp.RequestCtx
+		request.Init(&req, nil, nil)
+		request.SetUserValue(in, ctx)
+		handle(&request)
+		captured, _ := request.UserValue(out).(context.Context)
+		return captured
+	}
+}
+
+func startNativeMcpGateway(deps uimcp.Deps, dm *whatsapp.DeviceManager, oauthServer *mcpoauth.Server, keys *deviceapi.Policy) (func(), error) {
 	noop := func() {}
 	if !config.McpEnabled || !config.McpStreamingEnabled {
 		return noop, nil
@@ -88,7 +134,7 @@ func startNativeMcpGateway(deps uimcp.Deps, dm *whatsapp.DeviceManager, oauthSer
 		return noop, errors.New("MCP requires APP_BASIC_AUTH or MCP OAuth")
 	}
 	basicLimiter := newBasicAuthFailureLimiter()
-	authenticate := func(r *http.Request) (mcpoauth.HTTPPrincipal, error) {
+	authenticateAccount := func(r *http.Request) (mcpoauth.HTTPPrincipal, error) {
 		scheme, _, _, _ := parseBasicAuthorization(r.Header.Get("Authorization"))
 		if scheme == "basic" && basic != nil {
 			username, valid, err := authenticateNativeBasic(r, basic, basicLimiter, config.AppTrustedProxies)
@@ -113,6 +159,25 @@ func startNativeMcpGateway(deps uimcp.Deps, dm *whatsapp.DeviceManager, oauthSer
 			return mcpoauth.HTTPPrincipal{Key: "basic:" + user, Subject: user}, nil
 		}
 		return mcpoauth.HTTPPrincipal{}, errors.New("invalid credentials")
+	}
+	probe := newDeviceAccessProbe(keys)
+	authenticate := func(r *http.Request) (mcpoauth.HTTPPrincipal, error) {
+		captured := probe(r.Context(), r.Header.Values("Authorization"))
+		if captured == nil {
+			return mcpoauth.HTTPPrincipal{}, errors.New("invalid credentials")
+		}
+		access := func(ctx context.Context) context.Context { return deviceapi.WithAccessFrom(ctx, captured) }
+		// A device key never falls through to Basic or OAuth.
+		if token, ok := deviceKeyToken(r.Header.Get("Authorization")); ok {
+			grant, keyed := deviceapi.Grant(captured)
+			if !keyed {
+				return mcpoauth.HTTPPrincipal{}, errors.New("invalid device API key")
+			}
+			return mcpoauth.HTTPPrincipal{Key: "devicekey:" + deviceapi.Hash(token), Grant: &grant, Access: access}, nil
+		}
+		principal, err := authenticateAccount(r)
+		principal.Access = access
+		return principal, err
 	}
 	challenge := `Basic realm="GOWA MCP"`
 	if oauthServer != nil {

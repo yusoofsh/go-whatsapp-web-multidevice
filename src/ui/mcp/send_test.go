@@ -288,6 +288,13 @@ func TestHandleSendDispatch(t *testing.T) {
 		assert.True(t, svc.lastVideo.GifPlayback)
 		assert.False(t, svc.lastVideo.Compress) // video compress defaults false
 		assert.True(t, svc.lastVideo.HD)
+		assert.False(t, svc.lastVideo.AsNote)
+
+		_, err = h.handleSend(deviceCtx(), callReq(map[string]any{
+			"type": "video", "phone": "628", "video_url": "http://x/a.mp4", "as_note": true,
+		}))
+		require.NoError(t, err)
+		assert.True(t, svc.lastVideo.AsNote)
 	})
 
 	t.Run("allow_reshare", func(t *testing.T) {
@@ -344,10 +351,12 @@ func TestHandleSendDispatch(t *testing.T) {
 		svc := &stubSendService{}
 		h := InitMcpSend(svc, &stubResolver{})
 		_, err := h.handleSend(deviceCtx(), callReq(map[string]any{
-			"type": "location", "phone": "628", "latitude": "-6.2", "longitude": "106.8",
+			"type": "location", "phone": "628", "latitude": "-6.2", "longitude": "106.8", "name": "Monas", "address": "Jakarta",
 		}))
 		require.NoError(t, err)
 		require.NotNil(t, svc.lastLocation)
+		assert.Equal(t, "Monas", svc.lastLocation.Name)
+		assert.Equal(t, "Jakarta", svc.lastLocation.Address)
 	})
 
 	t.Run("contact", func(t *testing.T) {
