@@ -121,6 +121,7 @@ func (s *SendHandler) handleSend(ctx context.Context, request mcpg.CallToolReque
 			ReplyMessageID:  &replyID,
 			Mentions:        request.GetStringSlice("mentions", nil),
 			AllowReshare:    request.GetBool("allow_reshare", false),
+			AsGroupStatus:   request.GetBool("as_group_status", false),
 		})
 	case "image":
 		imageURL := request.GetString("image_url", "")
@@ -135,6 +136,7 @@ func (s *SendHandler) handleSend(ctx context.Context, request mcpg.CallToolReque
 			Compress:       request.GetBool("compress", true),
 			HD:             request.GetBool("hd", false),
 			AllowReshare:   request.GetBool("allow_reshare", false),
+			AsGroupStatus:  request.GetBool("as_group_status", false),
 		})
 	case "video":
 		videoURL := request.GetString("video_url", "")
@@ -151,6 +153,7 @@ func (s *SendHandler) handleSend(ctx context.Context, request mcpg.CallToolReque
 			Compress:       request.GetBool("compress", false),
 			HD:             request.GetBool("hd", false),
 			AllowReshare:   request.GetBool("allow_reshare", false),
+			AsGroupStatus:  request.GetBool("as_group_status", false),
 		})
 	case "audio":
 		audioURL := request.GetString("audio_url", "")

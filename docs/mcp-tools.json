@@ -1274,6 +1274,25 @@
                 "message"
               ]
             }
+          },
+          {
+            "if": {
+              "properties": {
+                "as_group_status": {
+                  "const": true
+                }
+              },
+              "required": [
+                "as_group_status"
+              ]
+            },
+            "then": {
+              "properties": {
+                "action": {
+                  "const": "revoke"
+                }
+              }
+            }
           }
         ],
         "properties": {
@@ -1294,6 +1313,10 @@
               "download_media"
             ],
             "type": "string"
+          },
+          "as_group_status": {
+            "description": "action=revoke: the message is a status posted to the group in phone. GOWA recognizes a stored one by itself; set this when it may no longer be in chat storage (default false)",
+            "type": "boolean"
           },
           "device_id": {
             "description": "Act as this device instead of the connection default",
@@ -1923,12 +1946,57 @@
               ]
             },
             "then": {
-              "properties": {
-                "phone": {
-                  "const": "status@broadcast"
+              "anyOf": [
+                {
+                  "properties": {
+                    "phone": {
+                      "const": "status@broadcast"
+                    }
+                  }
                 },
+                {
+                  "properties": {
+                    "as_group_status": {
+                      "const": true
+                    }
+                  },
+                  "required": [
+                    "as_group_status"
+                  ]
+                }
+              ],
+              "properties": {
                 "type": {
                   "const": "text"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "as_group_status": {
+                  "const": true
+                }
+              },
+              "required": [
+                "as_group_status"
+              ]
+            },
+            "then": {
+              "properties": {
+                "as_note": {
+                  "const": false
+                },
+                "type": {
+                  "enum": [
+                    "text",
+                    "image",
+                    "video"
+                  ]
+                },
+                "view_once": {
+                  "const": false
                 }
               }
             }
@@ -2653,7 +2721,11 @@
             "type": "string"
           },
           "allow_reshare": {
-            "description": "text/image/video: let viewers reshare the status; requires phone status@broadcast (default false)",
+            "description": "text/image/video: let viewers reshare the status; requires phone status@broadcast or as_group_status (default false)",
+            "type": "boolean"
+          },
+          "as_group_status": {
+            "description": "text/image/video: post as a 24-hour status of the group in phone, visible only to its members, instead of a chat message; not with duration, reply_message_id, view_once or as_note. In a group where only admins can send messages, this account must be an admin (default false)",
             "type": "boolean"
           },
           "as_note": {
@@ -2665,7 +2737,7 @@
             "type": "string"
           },
           "background_color": {
-            "description": "Text status background for status@broadcast",
+            "description": "Text status background; requires phone status@broadcast or as_group_status",
             "pattern": "^#[0-9a-fA-F]{6}$",
             "type": "string"
           },
@@ -2818,7 +2890,7 @@
             "type": "string"
           },
           "font": {
-            "description": "Text status font for status@broadcast",
+            "description": "Text status font; requires phone status@broadcast or as_group_status",
             "enum": [
               "system",
               "system_text",
@@ -2978,7 +3050,7 @@
             "type": "string"
           },
           "text_color": {
-            "description": "Text status foreground for status@broadcast",
+            "description": "Text status foreground; requires phone status@broadcast or as_group_status",
             "pattern": "^#[0-9a-fA-F]{6}$",
             "type": "string"
           },
